@@ -6,14 +6,17 @@ from pathlib import Path
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, median_filter
 
+from . import color
 from .library import gym_impacts
 from .media import (
     Curve,
     audio_stream,
-    decode_audio,
+    camera_input,
+    camera_seconds,
+    decode_room,
     encode_preview,
     probe,
-    seconds,
+    room_filter,
     video_stream,
 )
 from .models import Clip, Cut, CutSettings, Exercise, Footage, PublicProblem, Rep
@@ -250,7 +253,7 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
     video = video_stream(info)
     if not video:
         raise PublicProblem("No video stream in this file.")
-    duration = seconds(info, video)
+    duration = camera_seconds(path, info, video)
     if not 0.5 <= duration <= 1800:
         raise PublicProblem("Select training footage from 0.5 seconds to 30 minutes long.")
     rotation = next((int(str(d["rotation"])) for d in video.side_data_list if "rotation" in d), 0)
@@ -259,21 +262,26 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
     samples = sample_clip(root, path, duration, width / height, progress)
     progress(0.79, "Locating original audio peaks")
     has_audio = audio_stream(info) is not None
-    impacts = gym_impacts(decode_audio(path, duration)) if has_audio else ()
+    impacts = gym_impacts(decode_room(path, info, duration)) if has_audio else ()
     report = describe(samples, duration, width, height, impacts, has_audio)
     progress(0.86, "Preparing a browser preview")
     encode_preview(
         root,
         f"{key}.mp4",
         [
-            "-i",
-            str(path),
+            *camera_input(path, info, 0),
             "-map",
             "0:V:0",
             "-map",
             "0:a:0?",
             "-vf",
-            "scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+            "scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            "setsar=1," + color.video_filter(video.color_transfer, "cpu"),
+            *(["-af", room_filter(duration, 48000)] if has_audio else []),
+            "-fps_mode:v",
+            "passthrough",
+            "-enc_time_base:v",
+            "filter",
             "-c:v",
             "libx264",
             "-preset",
@@ -340,5 +348,5 @@ def plan_cut(video: Footage, settings: CutSettings) -> Cut:
         accents=tuple(round(t - start, 3) for t in accents if start <= t <= start + length),
         note=note,
         # Keep unverifiable legacy pictures intact when a user renders the same cut again.
-        picture_version=3,
+        picture_version=4,
     )

@@ -1,0 +1,119 @@
+"""Measure audio and picture positions through the actual analysis, proxy, cut and mix."""
+
+import os
+import shutil
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+import pytest
+
+from videoeditor import editing, footage, storage
+from videoeditor.media import FFMPEG, LOCAL, RATE, decode_audio, run
+from videoeditor.models import Choice, CutSettings, RenderRequest
+
+from .test_workflow import frame_hashes, level
+
+
+def camera(root: Path, video_delay: float, sound_delay: float) -> Path:
+    path = root / "source.mov"
+    flash = 1.3 + sound_delay - video_delay
+    run(
+        [
+            *FFMPEG,
+            "-f",
+            "lavfi",
+            "-itsoffset",
+            str(video_delay),
+            "-i",
+            f"testsrc2=s=320x180:r=30:d=4,drawbox=color=white:t=fill:enable='between(t,{flash:.3f},{flash + 0.1:.3f})'",
+            "-f",
+            "lavfi",
+            "-itsoffset",
+            str(sound_delay),
+            "-i",
+            r"aevalsrc=if(between(t\,1.3\,1.35)\,0.85*sin(2*PI*900*t)\,0):s=48000:d=4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-fps_mode:v",
+            "passthrough",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            str(path),
+        ],
+        60,
+    )
+    return path
+
+
+def check_alignment(path: Path, length: float, expected: float) -> None:
+    raw = run(
+        [
+            *FFMPEG,
+            *LOCAL,
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-vf",
+            "scale=2:2:flags=area,format=gray",
+            "-fps_mode:v",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ],
+        60,
+    )
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 4)
+    flash = np.flatnonzero(frames.mean(axis=1) > 225)
+    assert len(flash) >= 2
+    assert len(frames) == pytest.approx(length * 30, abs=1)
+    signal = decode_audio(path, length)
+    assert len(signal) == pytest.approx(length * RATE, abs=32)
+    impact = np.flatnonzero(abs(signal) > 0.35)
+    assert len(impact)
+    assert impact[0] / RATE == pytest.approx(expected, abs=0.028)
+    assert flash[0] / 30 == pytest.approx(impact[0] / RATE, abs=0.04)
+
+
+@pytest.mark.skipif(
+    os.getenv("VIDEOEDITOR_TEST_FORMATS") != "1", reason="Opt-in offset camera clocks"
+)
+@pytest.mark.parametrize(("video_delay", "audio_delay", "trim"), [(0.0, 0.4, 0.0), (0.5, 0.0, 0.4)])
+def test_camera_clocks(tmp_path: Path, video_delay: float, audio_delay: float, trim: float) -> None:
+    storage.prepare_storage(tmp_path)
+    pose = Path("data/models/pose_landmarker_lite.task")
+    (tmp_path / "models").mkdir(exist_ok=True)
+    shutil.copyfile(pose, tmp_path / "models" / pose.name)
+    source = camera(tmp_path, video_delay, audio_delay)
+    expected = 1.3 + audio_delay - video_delay
+    key = uuid4().hex
+    clip = footage.analyze_clip(tmp_path, source, key, source.name, lambda _p, _m: None)
+    assert any(abs(t - expected) < 0.03 for t in clip.analysis.impacts)
+    check_alignment(tmp_path / "previews" / (key + ".mp4"), 4, expected)
+    settings = CutSettings()
+    cut = footage.plan_cut(clip.analysis, settings).model_copy(
+        update={"start": trim, "duration": 4 - trim}
+    )
+    clean = editing.picture(tmp_path, source, clip, cut, "source")
+    check_alignment(clean, cut.duration, expected - trim)
+    tone = tmp_path / "marker.wav"
+    run([*FFMPEG, "-f", "lavfi", "-i", "sine=f=440:d=6", str(tone)], 30)
+    request = RenderRequest(
+        mode="local",
+        settings=settings,
+        aspect="source",
+        platform="TikTok",
+        permission=True,
+        choices=(Choice(track_id=uuid4().hex),),
+    )
+    mixed = tmp_path / "mixed.mp4"
+    editing.mix(clean, tone, mixed, cut, 0.145, clip, request)
+    check_alignment(mixed, cut.duration, expected - trim)
+    assert frame_hashes(clean) == frame_hashes(mixed)
+    assert level(decode_audio(mixed, cut.duration), 0.1, 0.2, 440) > 0.004

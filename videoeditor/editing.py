@@ -13,14 +13,17 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
 
+from . import color
 from .catalog import catalog, track_by_id
 from .footage import plan_cut
 from .media import (
     FFMPEG,
     LOCAL,
     audio_stream,
+    camera_input,
     open_readonly,
     probe,
+    room_filter,
     run,
     seconds,
     staging_directory,
@@ -358,23 +361,31 @@ def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect)
                     with verified_export(root, result.name, prior.original_sha256):
                         return Rendered(result, prior.original_sha256)
         # A render interrupted before the database commit has no trusted cache entry.
+    info = probe(path)
+    video = video_stream(info)
+    if video is None:
+        raise PublicProblem("The original video stream is missing. Check the source file.")
+    grade = color.video_filter(video.color_transfer, "cpu")
+    # Keep the actual end of the recording even when an older analysis undercounts VFR frames.
+    limit = (
+        ()
+        if cut.start + cut.duration >= clip.analysis.duration - 0.0001
+        else ("-t", str(cut.duration))
+    )
     with staging_file(root, f"{uuid4().hex}.mp4") as temp:
         run(
             [
                 *FFMPEG,
                 *LOCAL,
-                "-ss",
-                str(cut.start),
-                "-i",
-                str(path),
-                "-t",
-                str(cut.duration),
+                *camera_input(path, info, cut.start),
+                *limit,
                 "-map",
                 "0:V:0",
                 "-map",
                 "0:a:0?",
                 "-vf",
-                video_filter(aspect),
+                grade + "," + video_filter(aspect),
+                *(["-af", room_filter(cut.duration, 48000)] if clip.analysis.has_audio else []),
                 # A cut can start between frames. Rounding its timestamps to 1/fps loses frames.
                 "-fps_mode:v",
                 "passthrough",
@@ -460,8 +471,7 @@ def mix(
             "0:v:0",
             "-map",
             "[out]",
-            "-t",
-            str(cut.duration),
+            # The picture is already cut. Only the audio filter should bound the soundtrack.
             "-c:v",
             "copy",
             "-c:a",

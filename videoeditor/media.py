@@ -35,6 +35,11 @@ RATE = 16000
 class Stream(BaseModel):
     codec_type: str
     codec_name: str | None = None
+    has_b_frames: int = 0
+    r_frame_rate: str = ""
+    avg_frame_rate: str = ""
+    color_transfer: str | None = None
+    start_time: float | None = None
     width: int = 0
     height: int = 0
     tags: dict[str, str] = Field(default_factory=dict)
@@ -45,6 +50,7 @@ class Stream(BaseModel):
 
 class Container(BaseModel):
     duration: float | None = None
+    start_time: float | None = None
     tags: dict[str, str] = Field(default_factory=dict)
 
 
@@ -274,13 +280,84 @@ def seconds(info: Probe, stream: Stream) -> float:
     return duration
 
 
+class Packet(BaseModel):
+    pts_time: float | None = None
+    duration_time: float | None = None
+    flags: str = ""
+
+
+class Tail(BaseModel):
+    packets: list[Packet]
+
+
+def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
+    """A reordered VFR stream's declared duration can precede the last displayed frame."""
+    declared = seconds(info, video)
+    if not video.has_b_frames or video.r_frame_rate == video.avg_frame_rate:
+        return declared
+    start = video.start_time if video.start_time is not None else info.format.start_time or 0.0
+    tail = Tail.model_validate_json(
+        run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                *LOCAL,
+                "-select_streams",
+                "V:0",
+                "-read_intervals",
+                f"{max(0.0, start + declared - 2)}%",
+                "-show_entries",
+                "packet=pts_time,duration_time,flags",
+                "-of",
+                "json",
+                str(path),
+            ],
+            60,
+        )
+    )
+    ends = (
+        packet.pts_time + (packet.duration_time or 0) - start
+        for packet in tail.packets
+        if packet.pts_time is not None and "D" not in packet.flags
+    )
+    return max(declared, max(ends, default=declared))
+
+
+def camera_input(path: Path, info: Probe, start: float) -> tuple[str, ...]:
+    """Translate a cut from the first displayed frame to FFmpeg's container-relative seek."""
+    video = video_stream(info)
+    if video is None:
+        raise PublicProblem("Choose a source with a video stream.")
+    origin = info.format.start_time or 0.0
+    frame = origin if video.start_time is None else video.start_time
+    if not all(math.isfinite(v) for v in (start, frame, origin)) or start < 0:
+        raise PublicProblem("The camera start timestamp or cut position is invalid.")
+    return ("-ss", str(start + max(0.0, frame - origin)), "-i", str(path))
+
+
+def room_filter(duration: float, rate: int) -> str:
+    """Keep delayed sound delayed, then bound both leading and trailing silence to the cut."""
+    return (
+        f"aresample={rate}:async=1:first_pts=0,apad,atrim=duration={duration},asetpts=PTS-STARTPTS"
+    )
+
+
 def decode_audio(path: Path, limit: float) -> Signal:
+    """Music cues use time relative to the decoded track, independent of its container."""
+    return audio_samples((*LOCAL, "-i", str(path)), limit)
+
+
+def decode_room(path: Path, info: Probe, duration: float) -> Signal:
+    source = (*LOCAL, *camera_input(path, info, 0), "-af", room_filter(duration, RATE))
+    return audio_samples(source, duration)
+
+
+def audio_samples(source: tuple[str, ...], limit: float) -> Signal:
     pcm = run(
         [
             *FFMPEG,
-            *LOCAL,
-            "-i",
-            str(path),
+            *source,
             "-map",
             "0:a:0",
             "-t",
