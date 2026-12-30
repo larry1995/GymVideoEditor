@@ -63,9 +63,10 @@ def pose_model(root: Path) -> bytes:
 
 
 def frames(path: Path) -> Iterator[Frame]:
+    """Sample from the first displayed frame, excluding any leading audio from the pose clock."""
     frame_size = SIZE * SIZE * 3
     filters = (
-        f"fps={FPS},scale={SIZE}:{SIZE}:force_original_aspect_ratio=decrease,"
+        f"setpts=PTS-STARTPTS,fps={FPS},scale={SIZE}:{SIZE}:force_original_aspect_ratio=decrease,"
         f"pad={SIZE}:{SIZE}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
     command = [
@@ -73,6 +74,8 @@ def frames(path: Path) -> Iterator[Frame]:
         *LOCAL,
         "-i",
         str(path),
+        "-map",
+        "0:V:0",
         "-an",
         "-vf",
         filters,
