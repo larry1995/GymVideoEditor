@@ -50,7 +50,13 @@ def image_available(response: httpx.Response) -> bool:
     data.seek(0)
     try:
         with Image.open(data) as image:
+            if image.width * image.height > 4096 * 4096:
+                return False
             image.verify()
+        # JPEG verify() can succeed with missing scan lines. Decode the bounded image too.
+        data.seek(0)
+        with Image.open(data) as image:
+            image.load()
     except (OSError, SyntaxError, Image.DecompressionBombError):
         return False
     return True
