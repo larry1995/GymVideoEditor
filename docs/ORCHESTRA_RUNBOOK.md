@@ -47,6 +47,8 @@ The first startup validates the plan, checks the existing branch and runs native
 
 ## Independent reviews
 
+The project launcher disables Orchestra's extra between-task `/compact` prompt for its own manager process. The installed Windows bridge passed that prompt as a filesystem path. A completed compact event could therefore leave a worker waiting for a path and change the next assignment. Codex and Claude retain their built-in context management. This setting takes effect on the next manager launch and leaves other projects unchanged.
+
 For every native review round, the official reviewer alerts ve-lead with VE_DIFF_READY, the milestone, round and SHA-256 of `.orchestrate/review/Mn/diff.patch`. The lead dispatches that exact diff to ve-claude-reviewer. The reviewers inspect code, affected callers and tests independently. Each reports concrete evidence, remaining test gaps and BLOCKER, HIGH, MEDIUM or LOW findings. The lead records the second review in `.orchestrate/independent/Mn.md` against that hash and round. A pending record or baseline report cannot approve a patch. The official reviewer checks the matching evidence before approval and returns serious findings through the native fix cycle. Recheck the actual fix and rerun tests on the integration branch. Neither reviewer may push, merge, use personal data or grant approval on a user's behalf. M7 requires separate evidence for live and physical checks.
 
 ## Safe interruption

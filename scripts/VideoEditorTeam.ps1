@@ -476,7 +476,8 @@ function Invoke-VideoEditorTeam([ValidateSet('Start','Status','Stop')][string]$O
     $context = @{
         HERDR_SESSION=$session; HERDR_SOCKET_PATH=$null; HERDR_ENV=$null; HERDR_PANE_ID=$null
         ORCH_MODE='panes'; ORCH_SENTINEL_REPORTS='off'; ORCH_AUTO_UPDATE='off'
-        ORCH_NO_UPDATE_CHECK='1'; ORCH_LEAD_COMPACT='0'; GIT_TERMINAL_PROMPT='0'
+        # The local MSYS bridge rewrites the slash command as a Windows path.
+        ORCH_NO_UPDATE_CHECK='1'; ORCH_LEAD_COMPACT='0'; ORCH_COMPACT='0'; GIT_TERMINAL_PROMPT='0'
     }
     $prior = @{}
     $lock = $null
