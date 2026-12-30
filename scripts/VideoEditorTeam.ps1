@@ -313,6 +313,25 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
     Start-StudioClient $Role $pane $conversation
 }
 
+function Test-StudioPlanNotes([string]$Plan, [string]$Reference) {
+    # Orchestra's add_plan_note inserts one bullet immediately below this heading.
+    $lines = $Plan.Trim().Split("`n")
+    $position = 0
+    $afterHeading = $false
+    foreach ($expected in $Reference.Trim().Split("`n")) {
+        if ($afterHeading) {
+            while ($position -lt $lines.Count -and $lines[$position] -cne $expected -and
+                   $lines[$position] -cmatch '^- \S[^\r\n]*$') {
+                $position++
+            }
+        }
+        if ($position -ge $lines.Count -or $lines[$position] -cne $expected) { return $false }
+        $afterHeading = $expected -ceq 'Notes from user:'
+        $position++
+    }
+    return $position -eq $lines.Count
+}
+
 function Assert-StudioPlan {
     $file = Join-Path $runDir 'plan.md'
     $template = Join-Path $PSScriptRoot 'VideoEditorPlan.md'
@@ -323,10 +342,11 @@ function Assert-StudioPlan {
     }
     $plan = (Get-Content -LiteralPath $file -Raw).Replace("`r`n","`n")
     $reference = (Get-Content -LiteralPath $template -Raw).Replace("`r`n","`n")
-    if ($plan.Trim() -cne $reference.Trim()) {
-        throw 'The live plan differs from scripts/VideoEditorPlan.md. Preserve both and reconcile the changes before starting.'
+    $saved = Test-Path -LiteralPath $statePath -PathType Leaf
+    if ($plan.Trim() -cne $reference.Trim() -and (-not $saved -or -not (Test-StudioPlanNotes $plan $reference))) {
+        throw 'The live plan differs outside the saved milestone notes. Preserve both plans and reconcile them before starting.'
     }
-    if (-not (Test-Path -LiteralPath $statePath)) {
+    if (-not $saved) {
         Invoke-StudioProgram 'orch.cmd' @('sync') | Write-Host
     }
     $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json -Depth 80
@@ -334,10 +354,22 @@ function Assert-StudioPlan {
         $state.isolation -ne 'worktree' -or $state.workers.PSObject.Properties.Name.Count -ne 4 -or
         $state.reviewer -ne 've-codex-reviewer' -or $state.lead.name -ne 've-lead' -or
         $state.lead.model -ne (Get-StudioModel 've-lead') -or $state.reviewer_info.model -ne (Get-StudioModel $state.reviewer) -or
-        $state.lead_mode -ne 'events' -or !$state.auto_dispatch -or ($state.order[0..6] -join ',') -ne 'M1,M2,M3,M4,M5,M6,M7' -or
+        $state.lead_mode -ne 'events' -or !$state.auto_dispatch -or ($state.order -join ',') -cne 'M1,M2,M3,M4,M5,M6,M7' -or
+        $state.branch_check -ne 'always' -or $state.parallel_checks -ne 1 -or $state.max_parallel -ne 4 -or
         $state.check -ne 'pwsh.exe -NoProfile -NonInteractive -File ./scripts/Test-VideoEditor.ps1' -or
         $state.setup -ne 'pwsh.exe -NoProfile -NonInteractive -File ./scripts/Initialize-VideoEditorWorktree.ps1') {
         throw 'The saved plan does not match the approved VideoEditor configuration. Inspect orch status and the project plan.'
+    }
+    $sections = $reference -csplit '(?m)^## \[x\] M[1-7]: '
+    foreach ($id in $state.order) {
+        $task = $state.tasks.$id
+        $section = $sections[[int]$id.Substring(1)].Split("`n")
+        $dependencies = [regex]::Matches($section[1], '\bM[1-7]\b') | ForEach-Object Value
+        if ($task.review -isnot [bool] -or !$task.review -or
+            $section -cnotcontains "Prefer: $($task.prefer)" -or $section -cnotcontains "Model: $($task.model)" -or
+            ($task.deps -join ',') -cne ($dependencies -join ',')) {
+            throw "Saved $id routing, dependencies or independent review settings differ from the project plan."
+        }
     }
     foreach ($role in $workerNames) {
         $worker = $state.workers.$role
