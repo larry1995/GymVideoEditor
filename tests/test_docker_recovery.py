@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,6 +25,7 @@ SERVER = """
 import http.server
 import re
 from pathlib import Path
+from threading import Timer
 from uuid import uuid4
 
 instance = uuid4().hex.encode()
@@ -56,13 +58,22 @@ class Original(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data[offset:])
 
-http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Original).serve_forever()
+server = http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Original)
+# An aborted test runner must not leave a listening service behind.
+watchdog = Timer(240, server.shutdown)
+watchdog.daemon = True
+watchdog.start()
+server.serve_forever()
 """
 
 
 def docker(*args: str) -> str:
     result = subprocess.run(
-        [*DOCKER, *args], capture_output=True, text=True, encoding="utf8", timeout=180
+        [*DOCKER, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf8",
+        timeout=180 if args[0] == "run" else 30,
     )
     if result.returncode:
         raise RuntimeError(
@@ -86,45 +97,80 @@ def identity(container: str, label: str) -> None:
         raise RuntimeError("Refusing to operate on a container outside this test.")
 
 
+def cleanup(label: str, expected: str | None) -> None:
+    """Recover a lost run reply using both the per-run label and the exact unique name."""
+    if re.fullmatch("[0-9a-f]{32}", label) is None:
+        raise RuntimeError("Invalid disposable service label.")
+    for attempt in range(5):
+        listing = docker(
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            f"label=videoeditor.fixture={label}",
+            "--format",
+            "{{.ID}} {{.Names}} {{.State}}",
+        )
+        if listing:
+            break
+        if expected is not None or attempt == 4:
+            return
+        sleep(0.5)
+    fields = listing.split()
+    if len(fields) != 3 or fields[1] != f"videoeditor-range-{label}":
+        raise RuntimeError("Ambiguous test container. Check the disposable fixture label.")
+    container, _, state = fields
+    if expected is not None and container != expected:
+        raise RuntimeError("The disposable container identity changed during startup.")
+    identity(container, label)
+    if state == "created":
+        # A container that never started has no process to trigger --rm.
+        docker("rm", container)
+    elif state in {"running", "restarting"}:
+        docker("stop", "--time", "2", container)
+    elif state not in {"removing", "exited"}:
+        raise RuntimeError("Unexpected test container state. Check Docker Desktop.")
+
+
 @contextmanager
 def service(movie: Path) -> Iterator[tuple[str, str, str]]:
     label = uuid4().hex
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]
-    container = docker(
-        "run",
-        "--detach",
-        "--rm",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        "--user=65534:65534",
-        "--name",
-        f"videoeditor-range-{label}",
-        "--label",
-        f"videoeditor.fixture={label}",
-        "--memory=96m",
-        "--cpus=0.5",
-        "--pids-limit=24",
-        "--publish",
-        f"127.0.0.1:{port}:8080",
-        "--mount",
-        f"type=bind,source={movie},target=/camera.mp4,readonly",
-        IMAGE,
-        "python",
-        "-I",
-        "-B",
-        "-u",
-        "-c",
-        SERVER,
-    )
+    container: str | None = None
     try:
+        container = docker(
+            "run",
+            "--detach",
+            "--rm",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--user=65534:65534",
+            "--name",
+            f"videoeditor-range-{label}",
+            "--label",
+            f"videoeditor.fixture={label}",
+            "--memory=96m",
+            "--cpus=0.5",
+            "--pids-limit=24",
+            "--publish",
+            f"127.0.0.1:{port}:8080",
+            "--mount",
+            f"type=bind,source={movie},target=/camera.mp4,readonly",
+            IMAGE,
+            "python",
+            "-I",
+            "-B",
+            "-u",
+            "-c",
+            SERVER,
+        )
         identity(container, label)
         assert docker("port", container, "8080/tcp") == f"127.0.0.1:{port}"
         yield container, label, f"http://127.0.0.1:{port}/api"
     finally:
-        identity(container, label)
-        docker("stop", "--time", "2", container)
+        cleanup(label, container)
 
 
 def ready(base: str) -> str:
@@ -137,6 +183,34 @@ def ready(base: str) -> str:
                 if monotonic() > deadline:
                     raise
                 sleep(0.3)
+
+
+@pytest.mark.skipif(
+    os.getenv("VIDEOEDITOR_TEST_DOCKER_RECOVERY") != "1",
+    reason="Opt-in isolated Docker startup failure",
+)
+def test_lost_container_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let Docker launch a real disposable service, then lose the response to the caller."""
+    movie = tmp_path / "camera.mp4"
+    movie.write_bytes(b"range fixture")
+    original = docker
+    labels: list[str] = []
+
+    def lose_reply(*args: str) -> str:
+        result = original(*args)
+        if args[0] == "run":
+            labels.append(args[args.index("--label") + 1])
+            raise subprocess.TimeoutExpired("docker run", 180)
+        return result
+
+    monkeypatch.setattr(sys.modules[__name__], "docker", lose_reply)
+    with pytest.raises(subprocess.TimeoutExpired), service(movie):
+        pytest.fail("A lost response cannot identify a running server.")
+    assert len(labels) == 1
+    deadline = monotonic() + 12
+    while original("ps", "--all", "--filter", "label=" + labels[0], "--quiet"):
+        assert monotonic() < deadline, "The disposable service was not removed."
+        sleep(0.3)
 
 
 @pytest.mark.skipif(
