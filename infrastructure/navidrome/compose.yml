@@ -1,0 +1,40 @@
+# Bootstrap without published ports. The launcher adds a binding only after admin verification.
+name: videoeditor-navidrome
+services:
+  navidrome:
+    image: navidrome/navidrome:0.65.0@sha256:9e53a54af883627d7c4ca54a7a11c804e4b89844544eb715656fa93badce0ce4
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp
+    environment:
+      ND_MUSICFOLDER: /music
+      ND_DATAFOLDER: /data
+      ND_SCANNER_SCHEDULE: "@every 1m"
+      ND_SCANNER_WATCHERWAIT: "5s"
+      ND_SCANNER_FOLLOWSYMLINKS: "false"
+      ND_ENABLEEXTERNALSERVICES: "false"
+      ND_ENABLEINSIGHTSCOLLECTOR: "false"
+      ND_ENABLEGRAVATAR: "false"
+      ND_ENABLESHARING: "false"
+      ND_LOGLEVEL: warn
+    volumes:
+      - type: bind
+        source: ../../Music/Library
+        target: /music
+        read_only: true
+        bind:
+          create_host_path: false
+      - index:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:4533/ping"]
+      interval: 30s
+      start_period: 30s
+      start_interval: 2s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  index:

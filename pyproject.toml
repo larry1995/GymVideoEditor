@@ -1,0 +1,47 @@
+[project]
+name = "videoeditor"
+version = "0.1.0"
+description = "Local lifting video editor with music discovery and beat alignment"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "beets>=2.15.0,<3",
+    "fastapi>=0.120,<1",
+    "filelock>=3.20,<4",
+    "httpx2>=2.18,<3",
+    "keyring>=25.6,<27",
+    "mediafile>=0.18,<1",
+    "mediapipe>=0.10.31,<0.11",
+    "numpy>=2,<3",
+    "pillow>=12.2,<14",
+    "pydantic>=2.11,<3",
+    "python-dotenv>=1.1,<2",
+    "python-multipart>=0.0.20,<1",
+    "scipy>=1.15,<2",
+    "uvicorn>=0.56,<1",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15",
+    "pytest>=8.3",
+    "ruff>=0.12",
+    "scipy-stubs>=1.15",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = true
+files = ["videoeditor", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["mediapipe.*", "mediafile.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

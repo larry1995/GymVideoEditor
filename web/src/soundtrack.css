@@ -1,0 +1,467 @@
+.soundtrack {
+  --pad: clamp(16px, 1.7vw, 24px);
+  font-family: "DM Sans Variable", "Microsoft YaHei UI", sans-serif;
+}
+.soundtrack h1,
+.soundtrack h2 {
+  letter-spacing: -0.015em;
+}
+.music-grid {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1.08fr) minmax(430px, 1fr);
+  gap: 20px;
+}
+.music-side,
+.music-save,
+.finder,
+.obtain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 14px;
+}
+.music-side {
+  gap: 16px;
+}
+.soundtrack .listen,
+.soundtrack .picker {
+  padding: 0;
+  overflow: hidden;
+}
+.monitor-head,
+.now,
+.music-level,
+.match-note,
+.song-option,
+.choose-song,
+.song-search,
+.music-tabs,
+.music-tabs button,
+.save-audio,
+.guide-actions,
+.monitor-head .segmented button,
+.soundtrack h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.monitor-head,
+.match-note {
+  justify-content: space-between;
+}
+.monitor-head {
+  padding: 11px var(--pad);
+  font-weight: 600;
+}
+.monitor-head .row svg,
+.soundtrack h2 svg {
+  color: var(--lime);
+}
+.monitor-head .segmented {
+  margin: 0;
+  flex-shrink: 0;
+}
+.monitor-head .segmented button {
+  gap: 6px;
+  padding: 6px 13px;
+}
+.monitor-head .segmented svg {
+  width: 14px;
+  height: 14px;
+}
+.listen video,
+.no-video {
+  width: 100%;
+  display: block;
+  height: clamp(300px, 46vh, 565px);
+  background: #090a0c;
+  object-fit: contain;
+}
+.no-video {
+  display: grid;
+  place-items: center;
+  text-align: center;
+  background:
+    linear-gradient(#1011149c, #101114d9),
+    url("/lift.svg") center / cover;
+}
+.no-video h2 {
+  justify-content: center;
+  margin: 14px 0 8px;
+}
+.no-video p {
+  margin-bottom: 20px;
+  color: #dedfe2;
+}
+.listen-deck,
+.finder,
+.music-save {
+  padding: var(--pad);
+}
+.now {
+  gap: 14px;
+}
+.song-wording {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 4px;
+}
+.song-wording strong {
+  font-size: 16px;
+  font-weight: 650;
+}
+.now strong {
+  font: 650 19px/1.2 var(--title);
+}
+.transport,
+.song-play,
+.ai-sleeve {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+.transport {
+  color: var(--ink);
+  background: var(--lime);
+}
+.transport:hover {
+  background: #d4ff94;
+}
+.transport svg,
+.song-play svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+.song-play {
+  width: 32px;
+  height: 32px;
+  color: #ddd;
+  background: #ffffff0e;
+}
+.song-play svg {
+  width: 13px;
+  height: 13px;
+}
+.active .song-play {
+  color: var(--ink);
+  background: var(--lime);
+}
+.ai-sleeve {
+  width: 48px;
+  height: 48px;
+  border-radius: 9px;
+  background:
+    repeating-radial-gradient(ellipse at 30% 100%, transparent 0 2px, #130e322c 3px 4px),
+    conic-gradient(from 30deg at 10% 65%, #85ffea, #24485d, #2255cc, #89efdf);
+  box-shadow: inset 0 0 0 1px #ffffff20;
+  color: white;
+}
+.ai-sleeve.ember {
+  background:
+    repeating-linear-gradient(120deg, transparent 0 3px, #170f2729 3px 5px),
+    linear-gradient(145deg, #ffd673, #e44926 46%, #441651 86%);
+}
+.ai-sleeve.iris {
+  background:
+    repeating-radial-gradient(ellipse at 25% 25%, transparent 0 2px, #21195233 3px 5px),
+    linear-gradient(215deg, #ffaecb, #7d5be0 58%, #211952);
+}
+.ai-sleeve svg {
+  width: 26px;
+  height: 26px;
+  stroke-width: 1.3;
+}
+.listen-deck .wave {
+  height: 52px;
+  margin: 20px 0 8px;
+  background: transparent;
+}
+.song-clock {
+  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+}
+.music-level {
+  display: grid;
+  grid-template-columns: auto auto 1fr 38px;
+  font-size: 13px;
+  margin-top: 16px;
+  padding-top: 15px;
+  border-top: 1px solid var(--line);
+  color: #d0d2d9;
+}
+.music-level span {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.music-tabs {
+  background: #131417;
+  border-bottom: 1px solid var(--line);
+  gap: 0;
+}
+.music-tabs button {
+  color: #b3b6bf;
+  font-size: 15px;
+  font-weight: 600;
+  height: 61px;
+  flex: 1;
+  justify-content: center;
+  border-bottom: 2px solid transparent;
+}
+.music-tabs svg,
+.soundtrack h2 svg {
+  width: 18px;
+  height: 18px;
+}
+.music-tabs button[aria-pressed="true"] {
+  color: var(--lime);
+  background: linear-gradient(transparent, #c0fc630b);
+  border-color: var(--lime);
+}
+.soundtrack h2 {
+  font-size: 17px;
+  flex-shrink: 0;
+}
+.match-note .text-button {
+  white-space: nowrap;
+}
+.song-search {
+  position: relative;
+}
+.song-search svg {
+  position: absolute;
+  left: 12px;
+  color: var(--faint);
+  pointer-events: none;
+}
+.song-search input[type="search"] {
+  padding-left: 38px;
+  min-height: 38px;
+}
+.song-options {
+  max-height: 355px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: grid;
+  gap: 7px;
+}
+.song-options:empty {
+  display: none;
+}
+.song-option {
+  gap: 3px;
+  padding-right: 5px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #1d1e22;
+}
+.song-option:hover {
+  background: #25272b;
+}
+.song-option.active {
+  background: #232b1c;
+  border-color: #91bd54;
+}
+.choose-song {
+  flex: 1;
+  padding: 10px 5px 10px 11px;
+  gap: 13px;
+  border-radius: 10px;
+  outline-offset: -3px;
+}
+.song-state {
+  display: grid;
+  gap: 3px;
+  justify-items: end;
+  color: var(--lime);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.song-option.active .song-state small {
+  color: var(--lime);
+}
+.song-option .icon {
+  outline-offset: -3px;
+}
+.music-save .truncate {
+  font-weight: 600;
+  color: #c7c9d1;
+}
+.music-save .primary {
+  min-height: 46px;
+}
+.save-audio > *,
+.guide-actions > * {
+  flex: 1;
+}
+.guide-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+}
+.obtain {
+  margin-top: 18px;
+}
+.music-save .external {
+  font-size: 12px;
+}
+@media (max-width: 1000px) {
+  .music-grid {
+    gap: 14px;
+    grid-template-columns: minmax(0, 1fr) minmax(370px, 1fr);
+  }
+  .choose-song {
+    gap: 9px;
+  }
+  .song-option .icon {
+    width: 27px;
+  }
+  .monitor-head .segmented button {
+    padding: 5px 8px;
+  }
+  .listen video,
+  .no-video {
+    height: clamp(280px, 42vh, 490px);
+  }
+  .soundtrack .actions {
+    gap: 8px;
+  }
+  .music-tabs button {
+    font-size: 14px;
+    gap: 7px;
+  }
+}
+@media (max-width: 800px) {
+  .music-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .soundtrack .heading {
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+  .soundtrack .heading .actions {
+    width: 100%;
+  }
+  .soundtrack .recents {
+    max-width: none;
+    flex: 1;
+    min-width: 0;
+  }
+  .soundtrack .recents select {
+    width: 100%;
+  }
+  .listen video,
+  .no-video {
+    height: clamp(225px, 36vh, 390px);
+  }
+  .listen-deck .wave {
+    height: 34px;
+    margin: 14px 0 6px;
+    gap: 1px;
+  }
+  .song-options {
+    max-height: 322px;
+  }
+}
+@media (max-width: 555px) {
+  .soundtrack {
+    --pad: 14px;
+  }
+  .soundtrack .heading .button {
+    flex: 1;
+  }
+  .soundtrack .recents {
+    flex: 1 0 100%;
+  }
+  .song-option .cover,
+  .song-option .cover-link,
+  .song-option .ai-sleeve {
+    width: 38px;
+    height: 38px;
+  }
+  .song-option .song-wording strong {
+    font-size: 14px;
+  }
+  .song-option .song-state small,
+  .song-wording small {
+    font-size: 11px;
+  }
+  .song-play {
+    height: 27px;
+    width: 27px;
+  }
+  .song-option {
+    gap: 0;
+    padding-right: 2px;
+  }
+  .song-options {
+    max-height: 300px;
+  }
+  .choose-song {
+    padding: 9px 4px 9px 8px;
+  }
+  .music-tabs button {
+    font-size: 13px;
+    gap: 6px;
+    height: 53px;
+  }
+  .music-tabs button:first-child {
+    flex: 0.74;
+  }
+  .music-save .button {
+    padding-inline: 10px;
+    font-size: 13px;
+  }
+  .guide-actions {
+    grid-template-columns: 1fr;
+  }
+  .monitor-head {
+    gap: 4px;
+  }
+  .monitor-head .row {
+    gap: 6px;
+  }
+  .monitor-head small {
+    display: none;
+  }
+  .soundtrack .choices {
+    gap: 6px;
+  }
+  .soundtrack .choices button {
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+}
+@media (max-width: 370px) {
+  .song-state,
+  .monitor-head .segmented svg {
+    display: none;
+  }
+  .music-tabs button {
+    font-size: 12px;
+    gap: 5px;
+  }
+  .soundtrack .choices button {
+    padding: 6px;
+  }
+  .song-clock {
+    gap: 4px;
+  }
+  .song-clock small {
+    font-size: 11px;
+  }
+  .music-level {
+    gap: 6px;
+  }
+  .save-audio {
+    flex-wrap: wrap;
+  }
+  .save-audio .button {
+    white-space: nowrap;
+  }
+}

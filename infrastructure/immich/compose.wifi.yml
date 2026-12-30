@@ -1,0 +1,5 @@
+# Apply after initialization, only on a trusted Wi-Fi network.
+services:
+  immich-server:
+    ports:
+      - "${VIDEOEDITOR_WIFI_ADDRESS:?Select the approved Wi-Fi IPv4 address}:${VIDEOEDITOR_IMMICH_PORT:?Set the Studio host port}:2283"

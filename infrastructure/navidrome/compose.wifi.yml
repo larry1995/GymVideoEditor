@@ -1,0 +1,5 @@
+services:
+  navidrome:
+    restart: "no"
+    ports:
+      - "${NAVIDROME_PRIVATE_WIFI:?Use the Navidrome launcher on trusted private Wi-Fi}:4533:4533"

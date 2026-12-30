@@ -1,0 +1,456 @@
+[
+  {
+    "song": {
+      "artist": "TheFatRat",
+      "title": "Unity",
+      "genres": [
+        "Dance",
+        "Pop"
+      ],
+      "release_date": "2014",
+      "duration": 249.286
+    },
+    "source": "thefatrat",
+    "asset": "unity",
+    "video": "n8X9_MgEdCg",
+    "sha256": "c4f222b12ea53819b0af5240a1a880b0459485980bf1479b933844efc249505c",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 43974044,
+      "sha256": "50b01519c9bd479885a50055ca00b8799fb184a066e1569d5aad245bb7119f3f"
+    }
+  },
+  {
+    "song": {
+      "artist": "TheFatRat",
+      "title": "Xenogenesis",
+      "genres": [
+        "Dance",
+        "Electronic"
+      ],
+      "release_date": "2014-11-27",
+      "duration": 233.379
+    },
+    "source": "thefatrat",
+    "asset": "xenogenesis",
+    "video": "2Ax_EIb1zks",
+    "sha256": "fc8e1d59b0aa793bf1c84ab373c866f3687863ba91b35f19c4f5b022be8a3bad",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 41168156,
+      "sha256": "daceb403ab276b3a0f07aadd188810078e2359cd7b8d871bac3d6c371c6502df"
+    }
+  },
+  {
+    "song": {
+      "artist": "TheFatRat",
+      "title": "Monody (feat. Laura Brehm)",
+      "genres": [
+        "Dance",
+        "Pop"
+      ],
+      "release_date": "2015-11-07",
+      "duration": 290.467
+    },
+    "source": "thefatrat",
+    "asset": "monody",
+    "video": "B7xai5u_tnk",
+    "sha256": "06ea4302b78fb4c5d051a28151a4d6ad6f7ee7939df982ce965c4b8d77362138",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 51238476,
+      "sha256": "fc09140f4ef52083d825bd8e5b80ab70089e1b5e677fee18d07f21d5226367ba"
+    }
+  },
+  {
+    "song": {
+      "artist": "TheFatRat",
+      "title": "Time Lapse",
+      "genres": [
+        "Pop"
+      ],
+      "release_date": "2015-04-16",
+      "duration": 185.315
+    },
+    "source": "thefatrat",
+    "asset": "time-lapse",
+    "video": "3fxq7kqyWO8",
+    "sha256": "51e7d14e5da40d37ff929e4b133436d5cee87f77b31bf888565de99f7df90c86",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 32689604,
+      "sha256": "6bed09eac8a7f7a21b1e9ad381fee8e2e79358b5303fd3691ac40394d7fc3c1d"
+    }
+  },
+  {
+    "song": {
+      "artist": "TheFatRat",
+      "title": "The Calling (feat. Laura Brehm)",
+      "genres": [
+        "Dance"
+      ],
+      "release_date": "2016-03-31",
+      "duration": 233.591
+    },
+    "source": "thefatrat",
+    "asset": "the-calling",
+    "video": "KR-eV7fHNbM",
+    "sha256": "3ad0765c9c274042a2100919563139e6521cd70bdde43059078322038a48b8fb",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 41205484,
+      "sha256": "900ca94ce110be18e9d3efa9cc97e2718699ca8ba5963ab4da88815f353c2660"
+    }
+  },
+  {
+    "song": {
+      "artist": "TheFatRat",
+      "title": "Fly Away (feat. Anjulie)",
+      "genres": [
+        "Dance"
+      ],
+      "release_date": "2017-06-02",
+      "duration": 194.268
+    },
+    "source": "thefatrat",
+    "asset": "fly-away",
+    "video": "cMg8KaMdDYo",
+    "sha256": "b61ec6c76c3e56a0792e1eda0202476b857abd23217484d98b8bd10b0bd7d35b",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 34268876,
+      "sha256": "6b0bef75432bf6d710c82f9e4546d3979341d5b30943d013abe4296f19390a01"
+    }
+  },
+  {
+    "song": {
+      "artist": "TheFatRat & NEFFEX",
+      "title": "Back One Day (Outro Song)",
+      "genres": [
+        "Alternative"
+      ],
+      "release_date": "2022-12-16",
+      "duration": 231.732
+    },
+    "source": "thefatrat",
+    "asset": "back-one-day",
+    "video": "2QdPxdcMhFQ",
+    "sha256": "880ff0e51b9a88f15e33ee026200b5693fdd61d079c7a230027b5ea96e88d3f5",
+    "lossless": {
+      "format": "WAV",
+      "size_bytes": 40876188,
+      "sha256": "a7276c5a1b4df5790af860daa17d46e3e6ce03cb2c66a77611097aa9116e5a7f"
+    }
+  },
+  {
+    "song": {
+      "artist": "Nine Inch Nails",
+      "title": "1,000,000",
+      "genres": [
+        "Industrial Rock"
+      ],
+      "release_date": "2008-05-05",
+      "duration": 236.197
+    },
+    "source": "the-slip",
+    "asset": "02_1000000.mp3",
+    "sha256": "c85393b0a7189a0d9557b7eec6f322e054d4ee4eb230f14da87ab57c10f3b3b3",
+    "lossless": {
+      "format": "FLAC",
+      "size_bytes": 31241031,
+      "sha256": "6f0618aecab4813bf91087e84498b1b4ae5a3f6b95cf86d7f1daf595762e9bfa"
+    }
+  },
+  {
+    "song": {
+      "artist": "Nine Inch Nails",
+      "title": "Letting You",
+      "genres": [
+        "Industrial Rock"
+      ],
+      "release_date": "2008-05-05",
+      "duration": 229.51
+    },
+    "source": "the-slip",
+    "asset": "03_letting_you.mp3",
+    "sha256": "dfee22955b64a69e3e9cac140d313ca03b7987c346c98ada9097ba58ed9b84a4",
+    "lossless": {
+      "format": "FLAC",
+      "size_bytes": 30841400,
+      "sha256": "e3bae60e70d479742a899021e138209967f0ec4b13703d5b6e563c37d4c0c96c"
+    }
+  },
+  {
+    "song": {
+      "artist": "Nine Inch Nails",
+      "title": "Discipline",
+      "genres": [
+        "Industrial Rock"
+      ],
+      "release_date": "2008-05-05",
+      "duration": 259.183
+    },
+    "source": "the-slip",
+    "asset": "04_discipline.mp3",
+    "sha256": "fe4e323e6ef8a7b7e856f289c66c9683fde724ac0e6396a7ba984a31150158a7",
+    "lossless": {
+      "format": "FLAC",
+      "size_bytes": 33821827,
+      "sha256": "f6adeaab665aad7f6c46bcdecccbdb1c2a65e0ab35f1006b3a5f727611cfabfa"
+    }
+  },
+  {
+    "song": {
+      "artist": "Nine Inch Nails",
+      "title": "Echoplex",
+      "genres": [
+        "Industrial Rock"
+      ],
+      "release_date": "2008-05-05",
+      "duration": 285.239
+    },
+    "source": "the-slip",
+    "asset": "05_echoplex.mp3",
+    "sha256": "0749850112d9f6428de518db38beffb2346071dc744bcbb98874e66496f0dbdf",
+    "lossless": {
+      "format": "FLAC",
+      "size_bytes": 28710116,
+      "sha256": "2a5a274bc0ec13c8c9f0679db0ff61dc60c2158383c69098d8f16354f554ddd3"
+    }
+  },
+  {
+    "song": {
+      "artist": "Beastie Boys",
+      "title": "Now Get Busy",
+      "genres": [
+        "Hip-Hop"
+      ],
+      "release_date": "2004",
+      "duration": 145.868
+    },
+    "source": "wired",
+    "asset": "Beastie Boys - Now Get Busy.mp3",
+    "license": "nc-sampling+",
+    "sha256": "b44057a25c7f470eb1e3d68e2feb7bb0287c7609ae800e80b43353c2a9d36d91"
+  },
+  {
+    "song": {
+      "artist": "Chuck D",
+      "title": "No Meaning No (feat. Fine Arts Militia)",
+      "genres": [
+        "Hip-Hop"
+      ],
+      "release_date": "2004",
+      "duration": 192.679
+    },
+    "source": "wired",
+    "asset": "Chuck D - No Meaning No (feat. Fine Arts Militia).mp3",
+    "license": "nc-sampling+",
+    "sha256": "b1eaa456701eabd0e525f3799dd9fb8ff7a50e3578ad2831e949b433a4e7489b"
+  },
+  {
+    "song": {
+      "artist": "DJ Danger Mouse",
+      "title": "What U Sittin' On? (feat. Jemini, Cee Lo And Tha Alkaholiks)",
+      "genres": [
+        "Rap"
+      ],
+      "release_date": "2004",
+      "duration": 207.882
+    },
+    "source": "wired",
+    "asset": "DJ Danger Mouse - What U Sittin' On (feat. Jemini, Cee Lo And Tha Alkaholiks).mp3",
+    "license": "sampling+",
+    "sha256": "cdc98d7c161410f299506896739bfe5f3ae3070e7f85aed22bb4d0007595fda0"
+  },
+  {
+    "song": {
+      "artist": "The Rapture",
+      "title": "Sister Saviour (Blackstrobe Remix)",
+      "genres": [
+        "Indie"
+      ],
+      "release_date": "2004",
+      "duration": 425.195
+    },
+    "source": "wired",
+    "asset": "The Rapture - Sister Saviour (Blackstrobe Remix).mp3",
+    "license": "sampling+",
+    "sha256": "c3718157827abfee8df31d8d5aad7b8338f1e259441ecb23793fd205a8ac05cb"
+  },
+  {
+    "song": {
+      "artist": "Emin Nilsen",
+      "title": "Champion Of Death",
+      "genres": [
+        "Phonk",
+        "Electronica"
+      ],
+      "release_date": "2023-05-01",
+      "duration": 141.688
+    },
+    "source": "gmx-phonk",
+    "asset": "emin-nilsen__emin-nilsen-champion-of-death",
+    "sha256": "093bbbbd753d1f925eb62d4d753373b6f9dbf6cc72804ca079bbb955ab2d2411"
+  },
+  {
+    "song": {
+      "artist": "Emin Nilsen",
+      "title": "VOID",
+      "genres": [
+        "Phonk",
+        "Dance"
+      ],
+      "release_date": "2023-07-14",
+      "duration": 160.052
+    },
+    "source": "gmx-phonk",
+    "asset": "emin-nilsen__emin-nilsen-void",
+    "sha256": "c3de494b5eb9fc80203426ea4cca3349186aca859c3b8215a8e7ccc098cefd63"
+  },
+  {
+    "song": {
+      "artist": "Emin Nilsen",
+      "title": "MIST",
+      "genres": [
+        "Phonk",
+        "Electronic"
+      ],
+      "release_date": "2023-06-23",
+      "duration": 153.652
+    },
+    "source": "gmx-phonk",
+    "asset": "emin-nilsen__emin-nilsen-mist",
+    "sha256": "9e9c9b5ea0c5b5cf261aad5972103356ed74004c87d997bf1f35920dcb9e26cd"
+  },
+  {
+    "song": {
+      "artist": "Emin Nilsen",
+      "title": "INTERRA",
+      "genres": [
+        "Phonk",
+        "Electronica"
+      ],
+      "release_date": "2023-06-30",
+      "duration": 185.861
+    },
+    "source": "gmx-phonk",
+    "asset": "emin-nilsen__emin-nilsen-interra",
+    "sha256": "102e695830fb0304bb0b8cf853bcfdf33ee191d67a7e4a981dde4e92d81e434e"
+  },
+  {
+    "song": {
+      "artist": "Emin Nilsen",
+      "title": "SHAKEDOWN",
+      "genres": [
+        "Phonk",
+        "Electronic"
+      ],
+      "release_date": "2023-08-18",
+      "duration": 174.602
+    },
+    "source": "gmx-phonk",
+    "asset": "emin-nilsen__emin-nilsen-shakedown",
+    "sha256": "1ec52aaeed6542e5a7079c2f63328b2687f1c58b6c661c49c69495f45dcf7bb3"
+  },
+  {
+    "song": {
+      "artist": "Emin Nilsen",
+      "title": "DREAM CARD",
+      "genres": [
+        "Phonk",
+        "Dance"
+      ],
+      "release_date": "2023-11-24",
+      "duration": 168.046
+    },
+    "source": "gmx-phonk",
+    "asset": "emin-nilsen__emin-nilsen-dream-card",
+    "sha256": "91f699e92a2044a5aa3f72a0cf1f26c8e392d90a792fc02541b09fb97fa916db"
+  },
+  {
+    "song": {
+      "artist": "Elektronomia & Katie McConnell",
+      "title": "Shine On",
+      "genres": [
+        "Dance & EDM",
+        "Electronic"
+      ],
+      "release_date": "2018-10-06",
+      "duration": 232.777
+    },
+    "source": "elektronomia",
+    "asset": "shine-on",
+    "video": "VdSOu2IXa68",
+    "sha256": "a21a6c7bb7a3f0d1d35704f0095c565d5624b1d6d8811944d9b49c8bb9558c79",
+    "credit_title": "Elektronomia - Shine On (Ft. Katie McConnell)"
+  },
+  {
+    "song": {
+      "artist": "Elektronomia",
+      "title": "Summersong 2019",
+      "genres": [
+        "Melodic House",
+        "Electronic"
+      ],
+      "release_date": "2019-05-31",
+      "duration": 254.354
+    },
+    "source": "elektronomia",
+    "asset": "summersong-2019",
+    "video": "7DBKaLdKPOM",
+    "sha256": "9dbb080d59100c06b20afcb2888d9da20bbf6d369b4e4d3e4a720a93b1a77485",
+    "credit_title": "Elektronomia - Summersong 2019"
+  },
+  {
+    "song": {
+      "artist": "Elektronomia",
+      "title": "Summersong 2020",
+      "genres": [
+        "Melodic House",
+        "Electronic"
+      ],
+      "release_date": "2020-06-02",
+      "duration": 235.337
+    },
+    "source": "elektronomia",
+    "asset": "summersong-2020",
+    "video": "8o_qXjkLCns",
+    "sha256": "c4fd5ace7465584bffd3be6cd8be52e5519de769356d1b853f638548eeedb4f6",
+    "credit_title": "Elektronomia - Summersong 2020 [NomiaTunes Release]"
+  },
+  {
+    "song": {
+      "artist": "Stahl & Elektronomia",
+      "title": "Highlands",
+      "genres": [
+        "Euphoric Hardstyle",
+        "Electronic"
+      ],
+      "release_date": "2024-02-02",
+      "duration": 212.95
+    },
+    "source": "elektronomia",
+    "asset": "highlands",
+    "video": "vhcOgTtqRlc",
+    "sha256": "5d537e15ec292e17d90d2370cbb4ba2d38a85f16e9723db25787ba8c6ac873ea",
+    "credit_title": "Stahl & Elektronomia - Highlands [NomiaTunes Release]"
+  },
+  {
+    "song": {
+      "artist": "Elektronomia & Stahl",
+      "title": "Uplands",
+      "genres": [
+        "Euphoric Hardstyle",
+        "Electronic"
+      ],
+      "release_date": "2024-02-02",
+      "duration": 201.639
+    },
+    "source": "elektronomia",
+    "asset": "uplands",
+    "video": "wDgAjeUcaeY",
+    "sha256": "666e81dde50ac7ba5f98bbbb8500c4ea1d8ec9a0c4602b53e5fb5f8955ef27aa",
+    "credit_title": "Elektronomia & Stahl - Uplands [NomiaTunes Release]"
+  }
+]

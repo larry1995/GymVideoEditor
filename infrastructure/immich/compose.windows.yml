@@ -1,0 +1,20 @@
+# Overlay on the checksum-verified Immich release, Compose >= 2.24.4.
+name: videoeditor-immich
+services:
+  immich-server:
+    container_name: ${VIDEOEDITOR_IMMICH_PREFIX:-videoeditor_immich}_server
+    volumes: !override
+      - ${UPLOAD_LOCATION:?Set the local media directory}:/data
+    ports: !override []
+    restart: unless-stopped
+  immich-machine-learning:
+    container_name: ${VIDEOEDITOR_IMMICH_PREFIX:-videoeditor_immich}_machine_learning
+    restart: unless-stopped
+  redis:
+    container_name: ${VIDEOEDITOR_IMMICH_PREFIX:-videoeditor_immich}_redis
+    restart: unless-stopped
+  database:
+    container_name: ${VIDEOEDITOR_IMMICH_PREFIX:-videoeditor_immich}_postgres
+    restart: unless-stopped
+volumes:
+  pgdata:

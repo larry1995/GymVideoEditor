@@ -1,0 +1,5 @@
+# Only the Studio instance publishes a host port.
+services:
+  immich-server:
+    ports:
+      - "127.0.0.1:${VIDEOEDITOR_IMMICH_PORT:?Set the Studio host port}:2283"

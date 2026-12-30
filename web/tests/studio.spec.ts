@@ -1,0 +1,279 @@
+import { expect, test as base } from "@playwright/test";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { createInterface } from "node:readline";
+
+interface StudioFixture {
+  url: string;
+  folder: string;
+}
+
+const test = base.extend<{ studio: StudioFixture }>({
+  studio: async ({}, use) => {
+    const child = spawn("uv", ["run", "--frozen", "python", "-m", "tests.browser_server"], {
+      cwd: resolve(".."),
+      windowsHide: true,
+      env: {
+        ...process.env,
+        VIDEOEDITOR_REFRESH: "off",
+        VIDEOEDITOR_IMMICH_SYNC: "off",
+        VIDEOEDITOR_MUSIC_LIBRARY: "on",
+        VIDEOEDITOR_MUSIC_AUTOSCAN: "off",
+        VIDEOEDITOR_MUSICBRAINZ: "off",
+        IMMICH_URL: "",
+        IMMICH_API_KEY: "",
+      },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const closed = new Promise<number | null>((finish, fail) => {
+      child.once("error", fail);
+      child.once("close", finish);
+    });
+    const lines = createInterface({ input: child.stdout });
+    try {
+      const line = await lines[Symbol.asyncIterator]().next();
+      if (line.done) throw new Error("The browser fixture exited before reporting its port.");
+      await use(JSON.parse(line.value) as StudioFixture);
+    } finally {
+      child.stdin.end();
+      lines.close();
+      const code = await closed;
+      if (code !== 0) throw new Error("Browser fixture exited with status " + code);
+    }
+  },
+});
+
+test("scan a new MP3 from Music without losing the search or changing the original", async ({
+  page,
+  studio,
+}) => {
+  const inbox = resolve(studio.folder, "Music", "Inbox");
+  await mkdir(inbox, { recursive: true });
+  await page.goto(studio.url + "/#music");
+  await page.getByRole("button", { name: "本地歌曲" }).click();
+  const search = page.getByLabel("搜索匹配歌曲");
+  await search.fill("New arrival");
+  await expect(page.getByText("搜索结果 · 0 首")).toBeVisible();
+  const song = resolve(inbox, "Signal - New arrival.mp3");
+  execFileSync(
+    "ffmpeg",
+    ["-nostdin", "-v", "error", "-i", resolve(studio.folder, "Signal - 150.wav"), song],
+    {
+      windowsHide: true,
+    },
+  );
+  const original = await readFile(song);
+  await page.getByRole("button", { name: "扫描新歌" }).click();
+  await expect(page.getByRole("button", { name: "试听 New arrival" })).toBeVisible({ timeout: 30000 });
+  await expect(search).toHaveValue("New arrival");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("link", { name: "下载 MP3" }).click(),
+  ]);
+  expect((await readFile(await download.path())).equals(original)).toBeTruthy();
+  expect((await readFile(song)).equals(original)).toBeTruthy();
+});
+
+test("edit a clip, switch songs, preview and download both output modes", async ({ page, studio }) => {
+  const fixture = (name: string) => resolve(studio.folder, name);
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(studio.url);
+  await page.getByLabel("Choose video file").setInputFiles(fixture("motion.mp4"));
+  await expect(page.getByText("Music matches")).toBeVisible({ timeout: 90000 });
+  await expect(page.getByRole("combobox", { name: "Target length" })).toHaveValue("");
+  await page
+    .getByLabel("Choose local music")
+    .setInputFiles([fixture("Signal - 120.wav"), fixture("Signal - 150.wav")]);
+  await expect(page.locator(".match")).toHaveCount(2, { timeout: 20000 });
+  await page.locator(".match .queue").first().click();
+  await page.locator(".match .queue").last().click();
+  await page.getByRole("button", { name: "Charts", exact: true }).click();
+  await page.getByRole("button", { name: /Local mix/ }).click();
+  await expect(page.getByRole("button", { name: "Local only" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Downloadable", exact: true }).click();
+  await expect(page.getByText("Find full tracks", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /Social video/ }).click();
+  await expect(page.getByRole("button", { name: "Charts", exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  const late = page.getByRole("spinbutton", { name: /Song accent seconds for/ }).first();
+  await late.fill("100");
+  await expect(page.getByText(/Clear the cue for automatic timing/)).toBeVisible();
+  await expect(page.locator(".generate")).toBeDisabled();
+  await late.fill("");
+  await page.getByRole("button", { name: /Local mix/ }).click();
+  await expect(page.locator(".generate")).toBeDisabled();
+  await page.getByText("I have permission to use this audio").click();
+  await page.getByText("Render 2 mixes").click();
+  await expect(page.locator(".version")).toHaveCount(2, { timeout: 30000 });
+  await page.locator(".version").first().click();
+  const [original] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("link", { name: "Original sound MP4" }).click(),
+  ]);
+  expect(original.suggestedFilename()).toMatch(/-OriginalSound\.mp4$/);
+  expect((await readFile(await original.path())).length).toBeGreaterThan(10000);
+  await page.locator("video").evaluate(async (el: HTMLVideoElement) => {
+    el.muted = true;
+    await el.play();
+  });
+  await expect
+    .poll(() => page.locator("video").evaluate((el: HTMLVideoElement) => el.currentTime))
+    .toBeGreaterThan(0.1);
+  await page.getByText("Replace music").click();
+  await expect(page.locator(".match")).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("button", { name: "Discover", exact: true }).click();
+  await page.getByText("Add song or CSV").click();
+  await page.getByLabel("Song title").fill("Timing reference");
+  await page.getByRole("textbox", { name: "Artist", exact: true }).fill("Test signal");
+  await page.getByLabel("Song accent (seconds)").fill("20");
+  await page.getByRole("button", { name: "Add song", exact: true }).click();
+  await expect(page.getByText("Metadata only", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Add to edit", exact: true }).click();
+  await page.getByRole("button", { name: /Back to studio/ }).click();
+  await page.getByRole("button", { name: /Social video/ }).click();
+  await page.getByRole("combobox", { name: "Platform" }).selectOption("YouTube Shorts");
+  const cue = page.getByRole("spinbutton", { name: "Song accent seconds for Timing reference" });
+  await expect(cue).toHaveValue("20");
+  await cue.fill("0");
+  await expect(page.locator(".generate")).toBeDisabled();
+  await cue.fill("");
+  await expect(cue).toHaveValue("");
+  await cue.fill("20");
+  await expect(page.locator("body")).toHaveJSProperty("scrollWidth", 390);
+  await page.getByText("Export video", { exact: true }).click();
+  await expect(page.getByText("Sync guide", { exact: true })).toBeVisible({ timeout: 20000 });
+  await expect(page.getByRole("link", { name: "Original sound MP4" })).toHaveCount(0);
+  const [note] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("Save guide").click(),
+  ]);
+  const guide = await readFile(await note.path(), "utf8");
+  expect(guide).toContain("YouTube Shorts");
+  expect(guide).toContain("Timing reference");
+  expect(guide).toContain("no added music");
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("Download MP4").click(),
+  ]);
+  expect((await readFile(await download.path())).length).toBeGreaterThan(10000);
+  await page.getByRole("button", { name: "Discover", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search music" }).fill("Timing reference");
+  await page.locator(".track-title").click();
+  await page.getByRole("button", { name: "Favorite artist", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Unfavorite artist", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Block song", exact: true }).click();
+  await expect(page.getByText("No matching tracks")).toBeVisible();
+  await page.getByRole("button", { name: "Preferences", exact: true }).first().click();
+  await page.getByRole("button", { name: "Phonk", exact: true }).click();
+  await page.getByText("Blocked songs (1)").click();
+  await page.getByRole("button", { name: "Restore" }).click();
+  await page.getByText("Save preferences").click();
+  await expect(page.locator(".track-title")).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Preferences", exact: true }).first().click();
+  await expect(page.getByRole("button", { name: "Phonk", exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(page.getByLabel("Immich API key")).toHaveAttribute("type", "password");
+  expect(errors).toEqual([]);
+});
+
+test("audition music, compare gym sound, save audio and mix, then link a chart song", async ({
+  page,
+  studio,
+  request,
+}) => {
+  const fixture = (name: string) => resolve(studio.folder, name);
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const score = fixture("Composer - Original.flac");
+  execFileSync(
+    "ffmpeg",
+    [
+      "-nostdin",
+      "-v",
+      "error",
+      "-i",
+      fixture("Signal - 120.wav"),
+      "-metadata",
+      "genre=Phonk;AI Music",
+      score,
+    ],
+    { windowsHide: true },
+  );
+  const bytes = await readFile(score);
+  const uploaded = await request.post(studio.url + "/api/audio", {
+    multipart: { file: { name: "Composer - Original.flac", mimeType: "audio/flac", buffer: bytes } },
+  });
+  expect(uploaded.ok()).toBeTruthy();
+  const listing = await request.post(studio.url + "/api/metadata", {
+    data: {
+      song: { title: "Chart test", artist: "Test artist", genres: ["Pop"] },
+      listing: { platform: "Test chart", rank: 1, url: null },
+    },
+  });
+  expect(listing.ok()).toBeTruthy();
+  const [id] = (await listing.json()) as string[];
+  expect((await request.get(studio.url + "/api/tracks/" + id + "/original")).status()).toBe(404);
+  await page.goto(studio.url + "#music");
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await button("试听 Original").click();
+  const audio = page.locator(".listen audio");
+  await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(0.1);
+  await button("暂停试听").click();
+  const [master] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("下载 FLAC", { exact: true }).click(),
+  ]);
+  expect((await readFile(await master.path())).equals(bytes)).toBeTruthy();
+  const [mp3] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("下载 MP3", { exact: true }).click(),
+  ]);
+  expect(mp3.suggestedFilename()).toMatch(/\.mp3$/);
+  expect((await readFile(await mp3.path())).length).toBeGreaterThan(10000);
+  await page.getByLabel("导入训练视频").setInputFiles(fixture("motion.mp4"));
+  await expect(page.getByLabel("训练视频预览")).toBeVisible({ timeout: 90000 });
+  await button("开始试听").click();
+  await expect(button("暂停试听")).toBeVisible();
+  await button("原声").click();
+  await expect(audio).toHaveJSProperty("muted", true);
+  await button("配乐").click();
+  await expect(audio).toHaveJSProperty("muted", false);
+  await button("暂停试听").click();
+  const render = button("合成并下载配乐 MP4");
+  await expect(render).toBeDisabled();
+  await page.getByRole("checkbox").check();
+  const [video] = await Promise.all([page.waitForEvent("download", { timeout: 30000 }), render.click()]);
+  expect(video.suggestedFilename()).toMatch(/\.mp4$/);
+  expect((await readFile(await video.path())).length).toBeGreaterThan(10000);
+  await expect(page.getByText("下载原声版 MP4", { exact: true })).toBeVisible();
+  await button("AI Music Matching").click();
+  await expect(button("选择 Chart test")).toBeVisible();
+  await expect(render).toHaveCount(0);
+  await expect(page.getByText("下载 MP3", { exact: true })).toHaveCount(0);
+  await button("关联本地音频").click();
+  await page.getByLabel("Choose local music").setInputFiles(fixture("Signal - 150.wav"));
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(button("试听 Chart test")).toBeVisible();
+  await expect(page.getByRole("checkbox")).not.toBeChecked();
+  const [linked] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("下载 WAV", { exact: true }).click(),
+  ]);
+  expect(
+    (await readFile(await linked.path())).equals(await readFile(fixture("Signal - 150.wav"))),
+  ).toBeTruthy();
+  for (const width of [320, 390, 768, 1365]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
+  }
+  expect(errors).toEqual([]);
+});
