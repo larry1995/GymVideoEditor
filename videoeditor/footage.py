@@ -25,6 +25,13 @@ from .storage import now
 
 MIN_CYCLE_SAMPLES = 4
 MOTION_FLOOR = 0.004
+ANALYSIS_VERSION = 2
+
+
+def current_analysis(clip: Clip) -> bool:
+    if clip.analysis.analysis_version > ANALYSIS_VERSION:
+        raise PublicProblem("Update VideoEditor before processing this newer analysis.")
+    return clip.analysis.analysis_version == ANALYSIS_VERSION
 
 
 def tracking_gap(samples: list[Sample]) -> bool:
@@ -245,6 +252,7 @@ def describe(
         protected_end=keep_end,
         note=note,
         trim_basis="pose_and_motion",
+        analysis_version=ANALYSIS_VERSION,
     )
 
 

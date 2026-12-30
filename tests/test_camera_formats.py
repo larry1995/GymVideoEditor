@@ -7,12 +7,13 @@ from fractions import Fraction
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from videoeditor import editing, footage, gym_preview
+from videoeditor import editing, footage, gym_preview, storage
 from videoeditor.api import Dashboard
-from videoeditor.media import FFMPEG, LOCAL, run
-from videoeditor.models import CutSettings, Job
+from videoeditor.media import FFMPEG, LOCAL, RATE, decode_audio, probe, run, seconds, video_stream
+from videoeditor.models import Clip, CutSettings, Job
 from videoeditor.storage import find_clip
 
 from . import studio_client
@@ -74,7 +75,8 @@ def camera_samples(folder: Path) -> tuple[Path, ...]:
             "-f",
             "lavfi",
             "-i",
-            r"aevalsrc=if(between(t\,1.8\,1.83)\,0.8*sin(2*PI*850*t)\,0):s=48000:d=3",
+            r"aevalsrc=if(between(t\,1.8\,1.83)+between(t\,2.959\,2.980)\,"
+            r"0.8*sin(2*PI*850*t)\,0):s=48000:d=3",
             "-vf",
             r"select=if(lt(t\,1.5)\,1\,not(mod(n\,2)))",
             "-fps_mode",
@@ -142,6 +144,46 @@ def camera_samples(folder: Path) -> tuple[Path, ...]:
     for camera in (pq, hlg):
         assert timing(camera).streams[0].pix_fmt == "yuv420p10le"
     return uhd, vfr, fast, slow, pq, hlg
+
+
+def check_legacy_clock(root: Path, client: TestClient, clip: Clip, source: Path) -> None:
+    """Reopen a pre-versioned report whose reported duration cuts off the last impact."""
+    info = probe(source)
+    stream = video_stream(info)
+    assert stream
+    old = seconds(info, stream)
+    assert old < 2.959 < 2.980 < clip.analysis.duration
+    with storage.database(root) as db:
+        db.execute(
+            """UPDATE clips SET report=json_remove(
+                json_set(report,'$.analysis.duration',?,'$.analysis.protected_end',?),
+                '$.analysis.analysis_version') WHERE id=?""",
+            (old, old, clip.id),
+        )
+    assert not footage.current_analysis(storage.get_clip(root, clip.id)[1])
+    request = {
+        "mode": "social",
+        "settings": {},
+        "aspect": "source",
+        "platform": "Instagram Reels",
+        "choices": [{"track_id": None}],
+    }
+    proxy = root / "previews" / (clip.id + ".mp4")
+    previous = proxy.stat().st_mtime_ns
+    for attempt in range(2):
+        response = client.post(f"/api/clips/{clip.id}/exports", json=request).raise_for_status()
+        done = completed(client, Job.model_validate(response.json()))
+        assert done.status == "done", done.message
+        current = storage.get_clip(root, clip.id)[1]
+        assert footage.current_analysis(current) and current.created == clip.created
+        assert (previous == proxy.stat().st_mtime_ns) == (attempt == 1)
+        previous = proxy.stat().st_mtime_ns
+        edit = storage.get_edit(root, done.results[0])
+        assert edit.cut.duration == pytest.approx(clip.analysis.duration, abs=0.001)
+        movie = root / "exports" / edit.filename
+        assert len(timing(movie).frames) == len(timing(source).frames)
+        sound = decode_audio(movie, 3.1)
+        assert abs(sound[round(2.962 * RATE) : round(2.978 * RATE)]).max(initial=0) > 0.5
 
 
 @pytest.mark.skipif(
@@ -213,6 +255,8 @@ def test_camera_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             )
             assert bool(rendered.audio) == bool(info.audio)
             run([*FFMPEG, *LOCAL, "-i", str(proxy), "-f", "null", "-"], 90)
+            if asset.name == "variable.mp4":
+                check_legacy_clock(tmp_path, client, clip, existing[0])
     with studio_client(tmp_path) as client:
         restored = Dashboard.model_validate(client.get("/api/studio").raise_for_status().json())
         assert len(restored.clips) == len(inputs)

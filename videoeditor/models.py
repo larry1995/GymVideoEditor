@@ -181,6 +181,8 @@ class Footage(Record):
     note: str
     # Earlier analyses located one set without inspecting the remaining footage for other lifts.
     trim_basis: Literal["pose", "pose_and_motion"] = "pose"
+    # Reports saved before frame-relative sound and VFR tail checks have no version.
+    analysis_version: int = Field(default=1, ge=1)
 
 
 class Clip(Record):

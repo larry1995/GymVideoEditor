@@ -15,12 +15,13 @@ from uuid import uuid4
 
 from . import color
 from .catalog import catalog, track_by_id
-from .footage import plan_cut
+from .footage import analyze_clip, current_analysis, plan_cut
 from .media import (
     FFMPEG,
     LOCAL,
     audio_stream,
     camera_input,
+    checked_media,
     open_readonly,
     probe,
     room_filter,
@@ -44,7 +45,7 @@ from .models import (
     Track,
 )
 from .pose import Progress
-from .storage import database, get_audio, get_clip, now
+from .storage import database, get_audio, get_clip, now, save_clip
 
 PLATFORM_ACTION: dict[Platform, str] = {
     "Instagram Reels": "Create a Reel, select the video and tap Audio.",
@@ -486,8 +487,24 @@ def mix(
     verify_output(output, cut.duration, True)
 
 
-def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Progress) -> list[str]:
+def render_source(root: Path, clip_id: str, progress: Progress) -> tuple[Path, Clip]:
+    """Refresh a legacy proxy and its clock once, before choosing any music or cut duration."""
     path, clip = get_clip(root, clip_id)
+    if current_analysis(clip):
+        return path, clip
+    if path.parent != root / "video":
+        raise PublicProblem("Check the original in the editor's working folder.")
+    with checked_media(path) as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != clip.id:
+            raise PublicProblem("The working copy changed. Restore the verified original first.")
+        fresh = analyze_clip(root, path, clip.id, clip.name, lambda v, msg: progress(v * 0.04, msg))
+        updated = clip.model_copy(update={"analysis": fresh.analysis})
+        save_clip(root, updated, path)
+    return path, updated
+
+
+def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Progress) -> list[str]:
+    path, clip = render_source(root, clip_id, progress)
     cut = plan_cut(clip.analysis, request.settings)
     progress(0.04, "Choosing song offsets")
     versions = prepare(root, request, cut)
