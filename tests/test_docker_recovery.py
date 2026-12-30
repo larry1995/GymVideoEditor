@@ -25,7 +25,7 @@ SERVER = """
 import http.server
 import re
 from pathlib import Path
-from threading import Timer
+from threading import Event, Timer
 from uuid import uuid4
 
 instance = uuid4().hex.encode()
@@ -45,7 +45,9 @@ class Original(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         offset = 0
-        if self.headers.get('X-Expect-Resume'):
+        original_instance = self.headers.get('X-Interrupt-Instance')
+        paused = original_instance == instance.decode()
+        if self.headers.get('X-Expect-Resume') or (original_instance and not paused):
             if self.headers.get('Range') != 'bytes=1048576-':
                 self.send_error(416)
                 return
@@ -56,6 +58,11 @@ class Original(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'video/mp4')
         self.send_header('Content-Length', str(len(data)-offset))
         self.end_headers()
+        if paused:
+            self.wfile.write(data[:1048576])
+            self.wfile.flush()
+            Event().wait(30)
+            return
         self.wfile.write(data[offset:])
 
 server = http.server.ThreadingHTTPServer(('0.0.0.0', 8080), Original)
@@ -217,7 +224,7 @@ def test_lost_container_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     os.getenv("VIDEOEDITOR_TEST_DOCKER_RECOVERY") != "1",
     reason="Opt-in isolated Docker range fixture",
 )
-def test_range_after_container_restart(tmp_path: Path) -> None:
+def test_range_after_container_restart(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     source = tmp_path / "camera.mp4"
     run(
         [
@@ -272,7 +279,8 @@ def test_range_after_container_restart(tmp_path: Path) -> None:
         assert not tuple((root / "video").iterdir())
         identity(container, label)
         docker("restart", "--time", "2", container)
-        assert ready(base) != before
+        running = ready(base)
+        assert running != before
         storage.prepare_storage(root)
         second = immich.Session(base, {"X-Fixture": "ok", "X-Expect-Resume": "yes"})
         copy = immich_media.download(root, second, asset, lambda _progress, _message: None)
@@ -283,3 +291,23 @@ def test_range_after_container_restart(tmp_path: Path) -> None:
             == immich_media.fingerprints(source)
             == original_hash
         )
+
+        # Cut an active HTTP response at the server. The client must recover on its own.
+        fresh = tmp_path / "lost-response"
+        storage.prepare_storage(fresh)
+        client = immich.Session(base, {"X-Fixture": "ok", "X-Interrupt-Instance": running})
+        restarts: list[str] = []
+
+        def restart_server(progress: float, message: str) -> None:
+            if not restarts:
+                assert 0 < progress < 1 and not tuple((fresh / "video").iterdir())
+                identity(container, label)
+                docker("restart", "--time", "2", container)
+                restarts.append(ready(base))
+
+        caplog.clear()
+        recovered = immich_media.download(fresh, client, asset, restart_server)
+        assert len(restarts) == 1 and restarts[0] != running
+        assert any(record.msg == "retry_transport" for record in caplog.records)
+        assert immich_media.fingerprints(recovered.path) == original_hash
+        assert not immich_media.partial_path(fresh, client, asset).exists()
