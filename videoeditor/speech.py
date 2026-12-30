@@ -68,6 +68,7 @@ class Recognizer(Protocol):
         *,
         language: str | None,
         vad_filter: bool,
+        vad_parameters: dict[str, int],
         beam_size: int,
         word_timestamps: bool,
         condition_on_previous_text: bool,
@@ -165,7 +166,7 @@ def transcribe_audio(root: Path, samples: Signal, language: Language) -> Transcr
         )
     cache = check_path(root / "captions")
     cache.mkdir(exist_ok=True)
-    key = hashlib.sha256(f"cues-v1/{manifest.revision}/{language}/".encode())
+    key = hashlib.sha256(f"cues-v2/{manifest.revision}/{language}/".encode())
     key.update(memoryview(samples))
     target = check_path(cache / f"{key.hexdigest()}.json")
     lock = check_path(cache / "inference.lock")
@@ -185,6 +186,8 @@ def transcribe_audio(root: Path, samples: Signal, language: Language) -> Transcr
                 beam_size=3,
                 word_timestamps=True,
                 vad_filter=True,
+                # The first word can inherit the VAD window start after a long pause.
+                vad_parameters={"speech_pad_ms": 120},
                 condition_on_previous_text=False,
             )
             cues = tuple(c for s in segments for c in segment_cues(s, len(samples) / RATE))

@@ -5,9 +5,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from videoeditor.media import FFMPEG, run
+from videoeditor.media import FFMPEG, LOCAL, RATE, decode_audio, run
 from videoeditor.models import Problem
 from videoeditor.speech import installed, model_files, transcribe
 
@@ -26,6 +27,16 @@ def test_no_speech_or_model(tmp_path: Path) -> None:
         transcribe(tmp_path, tone, "en")
 
 
+def audible_bounds(wave: Path) -> tuple[float, float]:
+    """Measure the actual voice in 10 ms windows, excluding the synthesizer's silence."""
+    signal = decode_audio(wave, 12)
+    size = RATE // 100
+    frames = signal[: len(signal) // size * size].reshape(-1, size)
+    power = np.mean(frames**2, axis=1)
+    active = np.flatnonzero(power > power.max() * 0.035**2)
+    return float(active[0]) / 100, float(active[-1] + 1) / 100
+
+
 @pytest.mark.skipif(
     os.getenv("VIDEOEDITOR_TEST_SPEECH") != "1",
     reason="Opt-in installed local model and Windows English and Chinese voices",
@@ -38,9 +49,34 @@ def test_windows_transcription(tmp_path: Path) -> None:
     model.mkdir(parents=True)
     for name in model_files().files:
         shutil.copyfile(assets / name, model / name)
-    for code, language, phrase, check in (
-        ("409", "en", "Today we will practice the squat. Keep the camera steady.", "squat"),
-        ("804", "zh", "今天我们进行深蹲训练。请保持相机稳定，记录完整的训练过程。", "训练"),
+    room = tmp_path / "room.wav"
+    run(
+        [
+            *FFMPEG,
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=d=14:r=48000:color=pink:amplitude=0.05:seed=9",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=if(between(t\,0.6\,0.65)+between(t\,10.4\,10.45)\,0.75*sin(2*PI*1600*t)\,0):s=48000:d=14",
+            "-filter_complex",
+            "[0:a][1:a]amix=inputs=2:duration=first:normalize=0",
+            str(room),
+        ],
+        30,
+    )
+    assert transcribe(tmp_path, room, "auto").captions == ()
+    for code, language, phrase, check, last in (
+        (
+            "409",
+            "en",
+            "Today we will practice the squat. Keep the camera steady.",
+            "squat",
+            "steady",
+        ),
+        ("804", "zh", "今天我们进行深蹲训练。请保持相机稳定，记录完整的训练过程。", "训练", "过程"),
     ):
         wave = tmp_path / f"{language}.wav"
         subprocess.run(
@@ -63,13 +99,35 @@ def test_windows_transcription(tmp_path: Path) -> None:
             timeout=40,
             check=True,
         )
-        first = transcribe(tmp_path, wave, "auto")
+        onset, end = audible_bounds(wave)
+        mixed = tmp_path / f"{language}.m4a"
+        run(
+            [
+                *FFMPEG,
+                *LOCAL,
+                "-i",
+                str(room),
+                *LOCAL,
+                "-i",
+                str(wave),
+                "-filter_complex",
+                "[1:a]adelay=2250:all=1[voice];[0:a][voice]amix=inputs=2:duration=first:normalize=0",
+                "-c:a",
+                "aac",
+                str(mixed),
+            ],
+            30,
+        )
+        first = transcribe(tmp_path, mixed, "auto")
         assert first.language == language
-        assert check in " ".join(c.text for c in first.captions).lower()
+        text = "".join(c.text for c in first.captions).lower()
+        assert check in text and last in text
+        assert abs(first.captions[0].start - (2.25 + onset)) < 0.25
+        assert abs(first.captions[-1].end - (2.25 + end)) < 0.4
         assert all(
             a.end <= b.start for a, b in zip(first.captions, first.captions[1:], strict=False)
         )
         files = tuple((tmp_path / "captions").glob("*.json"))
         before = {p: p.stat().st_mtime_ns for p in files}
-        assert transcribe(tmp_path, wave, "auto") == first
+        assert transcribe(tmp_path, mixed, "auto") == first
         assert files and before == {p: p.stat().st_mtime_ns for p in files}
