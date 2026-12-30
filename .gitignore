@@ -6,6 +6,9 @@ __pycache__/
 *.py[cod]
 data/
 Music/
+VideoInbox/
+OriginalSound/
+/exports/
 immich/library/
 .checks/
 .orchestrate/
@@ -71,6 +74,15 @@ immich/library/
 *.ogg
 *.aiff
 *.xmp
+*.aae
+*.AAE
+*.lrv
+*.thm
+*.3gp
+*.m2ts
+*.h265
+*.hevc
+*.h264
 infrastructure/immich/**/*.local
 *.log
 web/node_modules/
