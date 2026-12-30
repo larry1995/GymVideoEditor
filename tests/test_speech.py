@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from videoeditor.media import FFMPEG, LOCAL, RATE, decode_audio, run
-from videoeditor.models import Problem
+from videoeditor.models import PublicProblem
 from videoeditor.speech import installed, model_files, transcribe
 
 
@@ -23,7 +23,7 @@ def test_no_speech_or_model(tmp_path: Path) -> None:
     tone = tmp_path / "tone.wav"
     run([*FFMPEG, "-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(tone)], 30)
     assert not installed(tmp_path)
-    with pytest.raises(Problem, match="Install-VideoEditorSpeechModel"):
+    with pytest.raises(PublicProblem, match="Install-VideoEditorSpeechModel"):
         transcribe(tmp_path, tone, "en")
 
 

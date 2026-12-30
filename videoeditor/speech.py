@@ -12,7 +12,7 @@ from filelock import FileLock
 from pydantic import Field, ValidationError, model_validator
 
 from .media import RATE, Signal, audio_stream, decode_audio, probe, seconds
-from .models import Name, Problem, Record, Seconds
+from .models import Name, PublicProblem, Record, Seconds
 
 type Language = Literal["auto", "en", "zh"]
 type ModelFile = Literal["config.json", "tokenizer.json", "vocabulary.txt", "model.bin"]
@@ -95,7 +95,7 @@ def model_files() -> ModelFiles:
 
 def check_path(path: Path) -> Path:
     if path.is_symlink() or path.is_junction() or (path.is_file() and path.stat().st_nlink != 1):
-        raise Problem("Use local speech files without links or junctions.")
+        raise PublicProblem("Use local speech files without links or junctions.")
     return path
 
 
@@ -112,11 +112,13 @@ def load_recognizer(directory: Path, manifest: ModelFiles) -> Recognizer:
     for name, digest in manifest.files.items():
         with check_path(directory / name).open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
-                raise Problem("Speech model checksum mismatch. Verify the installed model files.")
+                raise PublicProblem(
+                    "Speech model checksum mismatch. Verify the installed model files."
+                )
     try:
         package = cast(SpeechPackage, import_module("faster_whisper"))
     except (ImportError, OSError) as exc:
-        raise Problem(
+        raise PublicProblem(
             "Speech runtime unavailable. Restore the locked project dependencies."
         ) from exc
     return package.WhisperModel(
@@ -161,7 +163,7 @@ def transcribe_audio(root: Path, samples: Signal, language: Language) -> Transcr
     """Pass FFmpeg's mono float32 samples to Whisper, never a file or remote identifier."""
     manifest = model_files()
     if not installed(root):
-        raise Problem(
+        raise PublicProblem(
             "Install the local speech model with scripts/Install-VideoEditorSpeechModel.ps1."
         )
     cache = check_path(root / "captions")
@@ -175,7 +177,7 @@ def transcribe_audio(root: Path, samples: Signal, language: Language) -> Transcr
             try:
                 return Transcript.model_validate_json(target.read_bytes())
             except ValidationError as exc:
-                raise Problem(
+                raise PublicProblem(
                     "The local caption cache is damaged. Check the captions folder."
                 ) from exc
         try:
@@ -192,7 +194,7 @@ def transcribe_audio(root: Path, samples: Signal, language: Language) -> Transcr
             )
             cues = tuple(c for s in segments for c in segment_cues(s, len(samples) / RATE))
         except (OSError, RuntimeError) as exc:
-            raise Problem(
+            raise PublicProblem(
                 "Local speech inference failed. Check the model and available memory."
             ) from exc
         result = Transcript(
