@@ -30,11 +30,12 @@ try {
         $previous[$key] = [Environment]::GetEnvironmentVariable($key)
         Set-Item -LiteralPath "Env:$key" -Value $testEnvironment[$key]
     }
-    & uv run --frozen ruff format --check videoeditor tests
+    $pythonSources = @('videoeditor', 'tests', 'scripts/check_manager.py')
+    & uv run --frozen ruff format --check @pythonSources
     if ($LASTEXITCODE) { throw 'Python format check failed.' }
-    & uv run --frozen ruff check videoeditor tests
+    & uv run --frozen ruff check @pythonSources
     if ($LASTEXITCODE) { throw 'Python lint failed.' }
-    & uv run --frozen mypy
+    & uv run --frozen mypy @pythonSources
     if ($LASTEXITCODE) { throw 'Python type check failed.' }
     & uv run --frozen pytest -q --tb=short
     if ($LASTEXITCODE) { throw 'Integration tests failed.' }
