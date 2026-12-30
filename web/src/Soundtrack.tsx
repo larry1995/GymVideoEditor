@@ -194,6 +194,10 @@ function useAudition(
     requested.current = null;
     void player.play().catch(playbackError);
   }
+  function resumeAudition() {
+    // WebKit can finish a buffered seek without another canplay event.
+    if (track && requested.current === track.id) play();
+  }
   useEffect(() => {
     if (suspended) pause();
   }, [suspended]);
@@ -266,9 +270,8 @@ function useAudition(
       ref={audio}
       preload="auto"
       src={"/api/tracks/" + track.id + "/audio"}
-      onCanPlay={() => {
-        if (requested.current === track.id) play();
-      }}
+      onCanPlay={resumeAudition}
+      onSeeked={resumeAudition}
       onTimeUpdate={(e) => {
         if (!paired) setPosition(e.currentTarget.currentTime);
       }}
