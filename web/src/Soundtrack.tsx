@@ -1,3 +1,4 @@
+import { StudioVideo, StudioAudio } from "./Playback";
 import { useEffect, useRef, useState } from "react";
 import {
   AudioLines,
@@ -180,7 +181,11 @@ function useAudition(
   function play() {
     const player = paired ? video.current : audio.current;
     const music = audio.current;
-    if (!player || !music || !current || !track || suspended) return;
+    if (!current || !track || suspended) return;
+    if (!player || !music) {
+      requested.current = track.id;
+      return;
+    }
     setError("");
     if (player.ended) player.currentTime = 0;
     if (!paired) video.current?.pause();
@@ -265,7 +270,7 @@ function useAudition(
       Math.ceil((offset + elapsed) / interval),
     ) ?? [];
   const audioPlayer = track?.local && (
-    <audio
+    <StudioAudio
       key={key}
       ref={audio}
       preload="auto"
@@ -281,13 +286,14 @@ function useAudition(
     />
   );
   const videoPlayer = clip && (
-    <video
+    <StudioVideo
       key={clip.id}
       ref={video}
       controls
       playsInline
       preload="auto"
       aria-label="训练视频预览"
+      onCanPlay={resumeAudition}
       src={"/api/clips/" + clip.id + "/preview"}
       onPlaying={() => {
         if (!paired) audio.current?.pause();
@@ -488,6 +494,8 @@ export function Soundtrack({
   const permitted = consent === permissionKey;
   const latest = state.edits.find(
     (e) =>
+      e.sha256 &&
+      e.original_sha256 &&
       e.clip_id === clip?.id &&
       e.track_id === song?.id &&
       e.mode === "local" &&

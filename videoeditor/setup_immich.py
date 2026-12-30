@@ -9,7 +9,8 @@ from uuid import UUID
 
 import keyring
 from dotenv import load_dotenv
-from pydantic import BaseModel, HttpUrl, SecretStr
+from keyring.errors import KeyringError
+from pydantic import BaseModel, HttpUrl, SecretStr, ValidationError
 
 from . import immich
 from .models import Problem
@@ -145,4 +146,15 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Problem as exc:
+        raise SystemExit(str(exc)) from None
+    except ValidationError:
+        raise SystemExit(
+            "Unexpected Immich response. Check the local service and version."
+        ) from None
+    except (OSError, KeyringError):
+        raise SystemExit(
+            "Check the local editor directory and Windows Credential Manager."
+        ) from None

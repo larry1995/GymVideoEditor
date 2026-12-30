@@ -8,8 +8,8 @@ import httpx2 as httpx
 from pydantic import ValidationError
 
 from . import immich
-from .models import Problem, Record
-from .network import retry_read
+from .models import PublicProblem, Record
+from .network import NetworkProblem, direct, retry_read
 from .storage import now
 
 type PingStatus = Literal["pong", "denied", "failed"]
@@ -49,9 +49,11 @@ def verify_binding(address: str) -> None:
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except FileNotFoundError as exc:
-        raise Problem("Install PowerShell 7 to check the private Wi-Fi address.") from exc
+        raise PublicProblem("Install PowerShell 7 to check the private Wi-Fi address.") from exc
     except subprocess.TimeoutExpired as exc:
-        raise Problem("Wi-Fi binding check timed out. Check Docker Desktop and retry.") from exc
+        raise PublicProblem(
+            "Wi-Fi binding check timed out. Check Docker Desktop and retry."
+        ) from exc
     except subprocess.CalledProcessError as exc:
         reason = {
             2: "The saved address no longer matches a single private Wi-Fi address.",
@@ -61,23 +63,23 @@ def verify_binding(address: str) -> None:
             exc.returncode,
             f"Could not verify the Windows and Docker bindings (exit {exc.returncode}).",
         )
-        raise Problem(f"{reason} Run Start-Immich.cmd on trusted Wi-Fi and retry.") from exc
+        raise PublicProblem(f"{reason} Run Start-Immich.cmd on trusted Wi-Fi and retry.") from exc
 
 
 def ping(address: str) -> tuple[PingStatus, str]:
     """Probe only the server's public health route. Never send credentials or follow redirects."""
 
     def read() -> bytes:
-        response = httpx.get(
-            address + "/api/server/ping", trust_env=False, follow_redirects=False, timeout=1.5
-        )
-        return response.raise_for_status().content
+        with direct(httpx.Request("GET", address + "/api/server/ping"), 1.5) as response:
+            return response.raise_for_status().read()
 
     try:
-        Ping.model_validate_json(retry_read(read, "GET Immich /api/server/ping"))
+        Ping.model_validate_json(retry_read(read, "Immich ping"))
+    except (NetworkProblem, httpx.InvalidURL):
+        return "failed", "Check the direct Immich address in Preferences."
     except httpx.HTTPStatusError as exc:
         return "failed", f"GET /api/server/ping returned HTTP {exc.response.status_code}."
-    except httpx.TransportError as exc:
+    except httpx.HTTPError as exc:
         if isinstance(exc, httpx.ConnectError) and str(exc).startswith("[WinError 10013]"):
             return "denied", "Windows denied the PC's connection (WinError 10013)."
         return "failed", f"GET /api/server/ping failed on the PC ({type(exc).__name__})."
@@ -92,7 +94,9 @@ def check(root: Path) -> PhoneCheck:
     verify_binding(address)
     local, reason = ping(immich.MANAGED_ADDRESS)
     if local != "pong":
-        raise Problem(f"Immich loopback check failed. {reason} Run Start-Immich.cmd and retry.")
+        raise PublicProblem(
+            f"Immich loopback check failed. {reason} Run Start-Immich.cmd and retry."
+        )
     status, detail = ping(address)
     return PhoneCheck(
         address=address,

@@ -1,5 +1,24 @@
 import type { Job, Stage } from "./types";
 
+// Native media requests need the same tab's credentials, including after a worker restart.
+navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
+  if (event.source !== navigator.serviceWorker.controller) return;
+  if (event.data === "studio-session") {
+    event.ports[0].postMessage(sessionStorage.getItem("studio"));
+  }
+});
+
+export function downloadFile(path: string): void {
+  const worker = navigator.serviceWorker.controller;
+  if (!worker) throw new Error("Reopen VideoEditor.cmd to download files.");
+  const channel = new MessageChannel();
+  channel.port1.onmessage = (event: MessageEvent<string>) => {
+    channel.port1.close();
+    location.assign(event.data);
+  };
+  worker.postMessage({ download: path }, [channel.port2]);
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -10,7 +29,16 @@ export class ApiError extends Error {
 }
 
 async function receive<T>(path: string, options: RequestInit): Promise<T> {
-  const response = await fetch("/api" + path, options);
+  const headers = new Headers(options.headers);
+  const key = sessionStorage.getItem("studio");
+  if (key) headers.set("X-VideoEditor-Session", key);
+  const response = await fetch("/api" + path, {
+    ...options,
+    headers,
+    credentials: "omit",
+    mode: "same-origin",
+    redirect: "error",
+  });
   if (!response.ok) {
     const data = await response.text();
     const detail: unknown = data.startsWith("{")
@@ -30,6 +58,7 @@ export function read<T>(path: string): Promise<T> {
 export function send<T>(path: string, method: "POST" | "PUT" | "DELETE", payload: unknown): Promise<T> {
   return receive<T>(path, {
     method,
+    keepalive: method === "DELETE" && path === "/playback",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });

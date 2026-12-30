@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 
-from pydantic import HttpUrl, ValidationError
+from pydantic import HttpUrl
 
 from . import shared
 from .models import (
@@ -23,10 +23,12 @@ from .models import (
     Missing,
     MusicSource,
     Problem,
+    PublicProblem,
     Song,
     SourceStatus,
     Track,
 )
+from .network import NetworkProblem
 from .providers import Feed, feeds, shazam_entries
 from .releases import BY_ID, offer
 from .storage import (
@@ -40,6 +42,15 @@ from .storage import (
 )
 
 logger = logging.getLogger(__name__)
+FEED_UNAVAILABLE = "Check the provider connection and permissions, then refresh again."
+FEED_INVALID = "The provider sent no usable entries. The previous snapshot has been kept."
+
+
+def refresh_error(error: str | None) -> str | None:
+    """Old refresh failures may contain request URLs, credentials or provider response text."""
+    if error is None or error in (FEED_UNAVAILABLE, FEED_INVALID):
+        return error
+    return "Refresh failed. Retry the source for a current diagnostic."
 
 
 def source_status(root: Path) -> list[SourceStatus]:
@@ -53,7 +64,9 @@ def source_status(root: Path) -> list[SourceStatus]:
             **feed.info.model_dump(),
             count=counts.get(feed.info.id, 0),
             refreshed=statuses[feed.info.id]["refreshed"] if feed.info.id in statuses else None,
-            error=statuses[feed.info.id]["error"] if feed.info.id in statuses else None,
+            error=refresh_error(statuses[feed.info.id]["error"])
+            if feed.info.id in statuses
+            else None,
         )
         for feed in feeds()
     ]
@@ -81,13 +94,10 @@ def refresh_one(root: Path, feed: Feed) -> str | None:
     try:
         entries = feed.read()
         if not entries:
-            raise Problem("The provider returned no entries. The previous snapshot has been kept.")
+            raise Problem(FEED_INVALID)
     except (ValueError, KeyError, csv.Error) as exc:
-        if isinstance(exc, ValidationError):
-            error = str(exc.errors(include_input=False, include_url=False)[:2])
-        else:
-            error = str(exc)
-        logger.error("provider_failed", extra={"source_id": source, "reason": error})
+        error = FEED_UNAVAILABLE if isinstance(exc, NetworkProblem) else FEED_INVALID
+        logger.error("provider_failed", extra={"reason": type(exc).__name__})
         with database(root) as db:
             db.execute(
                 """INSERT INTO refreshes(source,attempted,error) VALUES(?,?,?)
@@ -119,7 +129,7 @@ def refresh(root: Path, selected: list[Feed]) -> list[str]:
 
 def import_entries(root: Path, entries: list[Entry]) -> list[str]:
     if not entries:
-        raise Problem("No songs found. Include a header followed by a title and artist.")
+        raise PublicProblem("No songs found. Include a header followed by a title and artist.")
     timestamp = now()
     with database(root) as db:
         db.executemany(
@@ -149,12 +159,12 @@ def parse_csv(payload: bytes, source: str) -> list[Entry]:
         if not row:
             continue
         if len(row) != len(columns):
-            raise Problem(f"CSV row {line} has {len(row)} cells, expected {len(columns)}.")
+            raise PublicProblem(f"CSV row {line} has {len(row)} cells, expected {len(columns)}.")
         fields = dict(zip(columns, (v.strip() for v in row), strict=True))
         title = fields.get("title") or fields.get("track_name") or fields.get("track")
         artist = fields.get("artist") or fields.get("artist_names") or fields.get("artist_name")
         if not title or not artist:
-            raise Problem(
+            raise PublicProblem(
                 f"CSV row {line} needs title and artist. Spotify track_name and artist_names also work."
             )
         url = fields.get("url") or fields.get("source_url")
@@ -185,7 +195,9 @@ def parse_csv(payload: bytes, source: str) -> list[Entry]:
             )
             result.append(Entry(song=song, listing=listing))
         except ValueError as exc:
-            raise Problem(f"CSV row {line}: {exc}") from exc
+            raise PublicProblem(
+                f"Check the numbers, links and song fields in CSV row {line}."
+            ) from exc
     return result
 
 

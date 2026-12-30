@@ -2,7 +2,15 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    StringConstraints,
+    ValidationInfo,
+    field_validator,
+)
 
 
 class Record(BaseModel):
@@ -12,6 +20,7 @@ class Record(BaseModel):
 
 
 type Key = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32,64}$")]
+type Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 type Name = Annotated[str, StringConstraints(min_length=1, max_length=400)]
 type Level = Annotated[float, Field(ge=0, le=1)]
 type Seconds = Annotated[float, Field(ge=0)]
@@ -198,7 +207,7 @@ class Cut(Record):
     accents: tuple[float, ...]
     note: str
     # Existing edits must still resolve their original-sound picture after renderer changes.
-    picture_version: Literal[1, 2] = 1
+    picture_version: Literal[1, 2, 3] = 1
 
 
 class Factor(Record):
@@ -247,6 +256,8 @@ class Sync(Record):
 
 
 class Edit(Record):
+    """Render-time hashes of the deliverable and its gym-sound picture. Null means unverified."""
+
     id: Key
     clip_id: Key
     track_id: Key | None
@@ -263,6 +274,8 @@ class Edit(Record):
     settings: CutSettings
     duck: bool
     music_volume: Level
+    sha256: Sha256 | None = None
+    original_sha256: Sha256 | None = None
 
 
 class Job(Record):
@@ -272,9 +285,21 @@ class Job(Record):
     message: str
     results: tuple[str, ...] = ()
 
+    @field_validator("message")
+    @classmethod
+    def safe_history(cls, value: str, info: ValidationInfo) -> str:
+        """Old failure messages were stored as 'ExceptionType: raw exception'."""
+        if info.data.get("status") == "error" and ": " in value:
+            return "Previous attempt failed. Check settings and retry."
+        return value
+
 
 class Problem(ValueError):
-    """An actionable input, processing or provider error safe to show in the studio."""
+    """An input, processing or provider error which may contain private details."""
+
+
+class PublicProblem(Problem):
+    """An actionable diagnostic with no private identifiers, paths or remote text."""
 
 
 class Missing(LookupError):

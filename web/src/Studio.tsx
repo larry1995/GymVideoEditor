@@ -1,3 +1,4 @@
+import { StudioVideo } from "./Playback";
 import { useRef, useState, type ChangeEvent } from "react";
 import {
   ArrowRight,
@@ -175,7 +176,7 @@ function ClipPanel({
           Change clip
         </button>
       </div>
-      <video
+      <StudioVideo
         ref={video}
         controls
         playsInline

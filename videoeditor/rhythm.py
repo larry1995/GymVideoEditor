@@ -8,7 +8,7 @@ from scipy import signal
 from scipy.ndimage import gaussian_filter1d, maximum_filter1d, median_filter, uniform_filter1d
 
 from .media import RATE, Curve, Signal
-from .models import AudioAnalysis, Problem, Segment
+from .models import AudioAnalysis, PublicProblem, Segment
 
 HOP = RATE // 100
 WINDOW = 1024
@@ -213,7 +213,7 @@ def best_segments(
 def analyze_audio(samples: Signal) -> AudioAnalysis:
     duration = len(samples) / RATE
     if duration < 1 or float(np.max(np.abs(samples))) < 0.0001:
-        raise Problem("Choose a non-silent track at least one second long.")
+        raise PublicProblem("Choose a non-silent track at least one second long.")
     features = spectrum(samples)
     envelope = onset_envelope(features.flux)
     onsets = signal.find_peaks(envelope, height=0.2, distance=7, prominence=0.14)[0] / 100.0

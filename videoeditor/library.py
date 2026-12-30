@@ -15,11 +15,14 @@ from .media import (
     Signal,
     audio_stream,
     decode_audio,
+    discard_upload,
     fingerprint,
     probe,
+    processing_upload,
+    publish_upload,
     video_stream,
 )
-from .models import AudioAnalysis, Missing, MusicSource, Problem, Song, Track
+from .models import AudioAnalysis, Missing, MusicSource, PublicProblem, Song, Track
 from .rhythm import analyze_audio
 from .storage import check_extension, database, now, song_key, verified_music_file
 
@@ -95,7 +98,7 @@ def retain_lossless(root: Path, key: str, upload: InputFile) -> None:
             (key,),
         ).fetchone()
         if not row:
-            raise Problem("The existing recording changed. Import the lossless file again.")
+            raise PublicProblem("The existing recording changed. Import the lossless file again.")
         if row["preferred"]:
             preferred = shared.below(root / "audio", row["preferred"])
             if verified_music_file(preferred, preferred.stem):
@@ -105,12 +108,14 @@ def retain_lossless(root: Path, key: str, upload: InputFile) -> None:
         if not stream or lossless(stream.codec_name):
             return
         if not verified_music_file(primary, row["digest"]):
-            raise Problem("Restore the original track before adding another encoding.")
+            raise PublicProblem("Restore the original track before adding another encoding.")
         path = root / "audio" / (upload.digest + check_extension(upload.name, "audio"))
         if path.exists() and not verified_music_file(path, upload.digest):
-            raise Problem("The stored lossless copy has been modified. Check the audio folder.")
+            raise PublicProblem(
+                "The stored lossless copy has been modified. Check the audio folder."
+            )
         if not path.exists():
-            upload.temp.replace(path)
+            publish_upload(upload, path)
         db.execute(
             """INSERT INTO music_publications(digest,preferred,state,updated)
                VALUES(?,?,'pending',?) ON CONFLICT(digest) DO UPDATE SET
@@ -124,8 +129,8 @@ def index_audio(
 ) -> ImportResult:
     """A selected Track links a local file. A Song supplies recording metadata only."""
     if isinstance(identity, Track) and identity.origin:
-        upload.temp.unlink(missing_ok=True)
-        raise Problem(
+        discard_upload(upload)
+        raise PublicProblem(
             "Restore the publisher's original download. Import other versions separately."
         )
     return index_recording(root, upload, lambda _: (identity, origin))
@@ -137,7 +142,7 @@ def index_recording(
     identify: Callable[[InputFile], tuple[Song | None, MusicSource | None]],
 ) -> ImportResult:
     """Match known audio locally before asking for labels on an unfamiliar recording."""
-    try:
+    with processing_upload(upload):
         suffix = check_extension(upload.name, "audio")
         duplicate = existing(root, upload.digest, b"")
         if duplicate:
@@ -145,10 +150,10 @@ def index_recording(
         info = probe(upload.temp)
         audio = audio_stream(info)
         if not audio or video_stream(info):
-            raise Problem(f"{upload.name} must contain audio without video.")
+            raise PublicProblem("Choose a recording with audio and no video.")
         samples = decode_audio(upload.temp, 1801)
         if len(samples) > RATE * 1800:
-            raise Problem("Import a single song up to 30 minutes long.")
+            raise PublicProblem("Import a single song up to 30 minutes long.")
         signature = fingerprint(upload.temp)
         duplicate = existing(root, upload.digest, signature)
         if duplicate:
@@ -159,10 +164,10 @@ def index_recording(
         link = identity if isinstance(identity, Track) else None
         if origin:
             if not identity or link or not identity.duration:
-                raise Problem("A publisher download needs a reviewed recording and duration.")
+                raise PublicProblem("A publisher download needs a reviewed recording and duration.")
             if abs(len(samples) / RATE - identity.duration) > 2:
-                raise Problem(
-                    f"Decoded duration does not match the full release of {identity.title}."
+                raise PublicProblem(
+                    "The decoded duration does not match the reviewed release. Check the source."
                 )
             tags = identity
         else:
@@ -174,8 +179,6 @@ def index_recording(
         key = link.id if link else song_key(tags) if tags.artist else upload.digest
         analysis = analyze_audio(samples)
         return store_audio(root, upload, key, suffix, signature, tags, analysis, origin, link)
-    finally:
-        upload.temp.unlink(missing_ok=True)
 
 
 def recording_by_id(db: sqlite3.Connection, key: str) -> sqlite3.Row | None:
@@ -204,13 +207,15 @@ def store_audio(
         collision = recording_by_id(db, key)
         if link and collision:
             if collision["receipt"] or (root / collision["path"]).exists():
-                raise Problem(
+                raise PublicProblem(
                     "This recording changed during import. Refresh the library and retry."
                 )
             tags = Song.model_validate_json(collision["tags"])
         elif collision and collision["digest"] != upload.digest:
             if origin:
-                raise Problem("A different recording already uses this entry. Check its file tags.")
+                raise PublicProblem(
+                    "A different recording already uses this entry. Check its file tags."
+                )
             key = upload.digest
         exact = db.execute(
             "SELECT song_id,name,tags FROM local_music WHERE digest=?", (upload.digest,)
@@ -218,11 +223,13 @@ def store_audio(
         name = upload.name
         if exact:
             if (link or origin) and exact["song_id"] != key:
-                raise Problem("This file belongs to another library entry. Check its file tags.")
+                raise PublicProblem(
+                    "This file belongs to another library entry. Check its file tags."
+                )
             key = exact["song_id"]
             tags = Song.model_validate_json(exact["tags"])
             name = exact["name"]
-        upload.temp.replace(path)
+        publish_upload(upload, path)
         db.execute(
             """INSERT OR REPLACE INTO local_music
                (song_id,digest,name,path,fingerprint,tags,analysis,updated) VALUES(?,?,?,?,?,?,?,?)""",
@@ -258,7 +265,7 @@ def retag(root: Path, key: str, tags: Song) -> str:
             or tag_key == song_key(Song.model_validate_json(item["tags"]))
             for item in db.execute("SELECT song_id,tags FROM local_music WHERE song_id<>?", (key,))
         ):
-            raise Problem(
+            raise PublicProblem(
                 "Another local recording already uses that artist and title. Add a version name."
             )
         if (
@@ -266,7 +273,9 @@ def retag(root: Path, key: str, tags: Song) -> str:
             and tag_key != key
             and db.execute("SELECT 1 FROM listings WHERE song_id=?", (tag_key,)).fetchone()
         ):
-            raise Problem("That name matches a different catalog recording. Add a version name.")
+            raise PublicProblem(
+                "That name matches a different catalog recording. Add a version name."
+            )
         new_key = key if row["receipt"] else tag_key
         db.execute(
             "UPDATE local_music SET song_id=?, tags=?, updated=? WHERE song_id=?",

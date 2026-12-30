@@ -1,12 +1,14 @@
 import { expect, test as base } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 interface StudioFixture {
   url: string;
   folder: string;
+  code: string;
 }
 
 const test = base.extend<{ studio: StudioFixture }>({
@@ -34,7 +36,9 @@ const test = base.extend<{ studio: StudioFixture }>({
     try {
       const line = await lines[Symbol.asyncIterator]().next();
       if (line.done) throw new Error("The browser fixture exited before reporting its port.");
-      await use(JSON.parse(line.value) as StudioFixture);
+      const studio = JSON.parse(line.value) as StudioFixture;
+      const code = await readFile(resolve(studio.folder, "browser-launch"), "ascii");
+      await use({ ...studio, code });
     } finally {
       child.stdin.end();
       lines.close();
@@ -44,13 +48,130 @@ const test = base.extend<{ studio: StudioFixture }>({
   },
 });
 
+test("keep studio access confined to the signed-in tab and origin", async ({ page, studio }) => {
+  const login = page.waitForResponse(studio.url + "/api/session");
+  await page.goto(studio.url + "/launch#" + studio.code + "/studio");
+  const response = await login;
+  expect(response.status()).toBe(204);
+  expect(await response.request().headerValue("origin")).toBe(studio.url);
+  expect(await response.headerValue("referrer-policy")).toBe("same-origin");
+  await page.waitForURL(studio.url + "/");
+  await expect(page.getByLabel("Choose video file")).toBeAttached();
+  const received: boolean[] = [];
+  const other = createServer((request, response) => {
+    const headers = request.headers;
+    received.push(Boolean(headers.cookie || headers.authorization || headers["x-videoeditor-session"]));
+    response.end();
+  });
+  await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = other.address();
+    if (!address || typeof address === "string") throw new Error("Missing loopback port");
+    await page.evaluate(async (port) => {
+      const target = "http://127.0.0.1:" + port + "/api/";
+      await fetch(target + "studio", {
+        mode: "no-cors",
+        credentials: "include",
+      });
+      await new Promise<void>((resolve) => {
+        const image = new Image();
+        image.onload = image.onerror = () => resolve();
+        image.src = target + "cover";
+      });
+    }, address.port);
+    expect(received).toEqual([false, false]);
+    const separate = await page.context().newPage();
+    await separate.goto(studio.url);
+    expect(await separate.evaluate(() => sessionStorage.getItem("studio") === null)).toBe(true);
+    expect(await separate.evaluate(async () => (await fetch("/api/studio")).status)).toBe(401);
+  } finally {
+    other.close();
+  }
+});
+
+test("renew native playback past 60 seconds, seek and revoke on page exit", async ({
+  page,
+  studio,
+  context,
+}) => {
+  test.setTimeout(210000);
+  const renewals: string[] = [];
+  page.on("response", (response) => {
+    const request = response.request();
+    if (response.url() === studio.url + "/api/playback" && request.method() === "PUT" && response.ok()) {
+      renewals.push((request.postDataJSON() as { view: string }).view);
+    }
+  });
+  await page.goto(studio.url + "/launch#" + studio.code + "/studio");
+  await page.waitForURL(studio.url + "/");
+  await page.getByLabel("Choose video file").setInputFiles(resolve(studio.folder, "motion.mp4"));
+  const video = page.locator(".preview video");
+  await expect(video).toBeVisible({ timeout: 90000 });
+  const mediaURL = () => video.evaluate((el: HTMLVideoElement) => el.src);
+  const original = await mediaURL();
+  const view = new URL(original).searchParams.get("view");
+  const range = (url: string) => context.request.get(url, { headers: { Range: "bytes=4096-4159" } });
+  const revoked = async (url: string) =>
+    expect.poll(async () => (await range(url)).status(), { timeout: 8000 }).toBe(401);
+  const initial = await range(original);
+  expect(initial.status()).toBe(206);
+  const started = performance.now();
+  // Use wall time and the app's unmodified renewal timer. Never renew from the test.
+  await page.waitForTimeout(62000);
+  expect(performance.now() - started).toBeGreaterThan(60000);
+  expect(renewals.filter((item) => item === view).length).toBeGreaterThanOrEqual(3);
+  expect((await mediaURL()) === original).toBe(true);
+  const late = await range(original);
+  expect(late.status()).toBe(206);
+  expect(late.headers()["content-range"]).toMatch(/^bytes 4096-4159\//);
+  expect((await late.body()).equals(await initial.body())).toBe(true);
+  // Count server responses during the native load and seek alone, excluding the explicit probes.
+  const rangeCount = async () => (await readFile(resolve(studio.folder, "video-ranges"))).length;
+  const before = await rangeCount();
+  await video.evaluate((el: HTMLVideoElement) => {
+    el.muted = true;
+    el.load();
+  });
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.readyState)).toBeGreaterThan(0);
+  await video.evaluate(async (el: HTMLVideoElement) => {
+    el.currentTime = 3;
+    await el.play();
+  });
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime)).toBeGreaterThan(3.1);
+  expect(await rangeCount()).toBeGreaterThan(before);
+  await page.reload();
+  await revoked(original);
+  const reloaded = await mediaURL();
+  expect((await range(reloaded)).status()).toBe(206);
+  await page.goto(studio.url + "/api/health");
+  await revoked(reloaded);
+  await page.goBack();
+  await expect(video).toBeVisible();
+  const restored = await mediaURL();
+  expect((await range(restored)).status()).toBe(206);
+  // Back navigation may reload instead of using the cache. Also exercise persisted events in place.
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })),
+  );
+  await revoked(restored);
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
+  );
+  await expect.poll(async () => (await mediaURL()) !== restored).toBe(true);
+  const resumed = await mediaURL();
+  expect((await range(resumed)).status()).toBe(206);
+  await page.close();
+  await revoked(resumed);
+});
+
 test("scan a new MP3 from Music without losing the search or changing the original", async ({
   page,
   studio,
 }) => {
   const inbox = resolve(studio.folder, "Music", "Inbox");
   await mkdir(inbox, { recursive: true });
-  await page.goto(studio.url + "/#music");
+  await page.goto(studio.url + "/launch#" + studio.code + "/music");
+  await page.waitForURL(studio.url + "/#music");
   await page.getByRole("button", { name: "本地歌曲" }).click();
   const search = page.getByLabel("搜索匹配歌曲");
   await search.fill("New arrival");
@@ -79,7 +200,8 @@ test("edit a clip, switch songs, preview and download both output modes", async 
   const fixture = (name: string) => resolve(studio.folder, name);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(studio.url);
+  await page.goto(studio.url + "/launch#" + studio.code + "/studio");
+  await page.waitForURL(studio.url + "/");
   await page.getByLabel("Choose video file").setInputFiles(fixture("motion.mp4"));
   await expect(page.getByText("Music matches")).toBeVisible({ timeout: 90000 });
   await expect(page.getByRole("combobox", { name: "Target length" })).toHaveValue("");
@@ -188,8 +310,13 @@ test("edit a clip, switch songs, preview and download both output modes", async 
 test("audition music, compare gym sound, save audio and mix, then link a chart song", async ({
   page,
   studio,
-  request,
 }) => {
+  const request = page.request;
+  await page.goto(studio.url + "/launch#" + studio.code + "/music");
+  await page.waitForURL(studio.url + "/#music");
+  const key = await page.evaluate(() => sessionStorage.getItem("studio"));
+  if (!key) throw new Error("Missing studio session");
+  const headers = { "X-VideoEditor-Session": key, Origin: studio.url };
   const fixture = (name: string) => resolve(studio.folder, name);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -210,10 +337,12 @@ test("audition music, compare gym sound, save audio and mix, then link a chart s
   );
   const bytes = await readFile(score);
   const uploaded = await request.post(studio.url + "/api/audio", {
+    headers,
     multipart: { file: { name: "Composer - Original.flac", mimeType: "audio/flac", buffer: bytes } },
   });
   expect(uploaded.ok()).toBeTruthy();
   const listing = await request.post(studio.url + "/api/metadata", {
+    headers,
     data: {
       song: { title: "Chart test", artist: "Test artist", genres: ["Pop"] },
       listing: { platform: "Test chart", rank: 1, url: null },
@@ -221,8 +350,9 @@ test("audition music, compare gym sound, save audio and mix, then link a chart s
   });
   expect(listing.ok()).toBeTruthy();
   const [id] = (await listing.json()) as string[];
-  expect((await request.get(studio.url + "/api/tracks/" + id + "/original")).status()).toBe(404);
-  await page.goto(studio.url + "#music");
+  const original = await request.get(studio.url + "/api/tracks/" + id + "/original", { headers });
+  expect(original.status()).toBe(404);
+  await page.reload();
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   await button("试听 Original").click();
   const audio = page.locator(".listen audio");

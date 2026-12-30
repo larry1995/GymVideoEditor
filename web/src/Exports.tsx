@@ -1,3 +1,4 @@
+import { StudioVideo } from "./Playback";
 import {
   Check,
   ChevronRight,
@@ -31,6 +32,7 @@ export function Exports({
   connect: () => void;
 }) {
   const current = state.edits.find((e) => e.id === active) ?? state.edits[0];
+  const verified = current?.sha256 && current.original_sha256;
   const base = current ? "/api/exports/" + current.id : "";
   const sent = state.transfers.items.find(
     (t) => t.direction === "return" && t.resource === current?.id,
@@ -60,13 +62,31 @@ export function Exports({
       ) : (
         <div className="export-grid">
           <section className="card finished">
-            <video controls playsInline key={current.id} src={base + "/video"} preload="metadata" />
+            {verified ? (
+              <StudioVideo
+                controls
+                playsInline
+                key={current.id}
+                src={base + "/video"}
+                preload="metadata"
+              />
+            ) : (
+              <p role="status">
+                VideoEditor cannot verify this older export because it has no saved checksum. Render it
+                again from the source clip to preview, download or send it to Immich.
+              </p>
+            )}
             <div className="finished-details stack">
               <div>
                 <div className="row between">
-                  <span className="pill local">
-                    <Check size={13} />
-                    Ready
+                  <span className={verified ? "pill local" : "pill"}>
+                    {verified ? (
+                      <>
+                        <Check size={13} /> Ready
+                      </>
+                    ) : (
+                      "Render again"
+                    )}
                   </span>
                   <small>{dateTime(current.created)}</small>
                 </div>
@@ -82,11 +102,13 @@ export function Exports({
                 </p>
               </div>
               <div className="actions">
-                <a className="button primary" download href={base + "/download"}>
-                  <Download />
-                  {current.mode === "local" ? "Download mix" : "Download MP4"}
-                </a>
-                {current.mode === "local" && (
+                {verified && (
+                  <a className="button primary" download href={base + "/download"}>
+                    <Download />
+                    {current.mode === "local" ? "Download mix" : "Download MP4"}
+                  </a>
+                )}
+                {verified && current.mode === "local" && (
                   <a className="button" download href={base + "/original-sound"}>
                     <Volume2 />
                     Original sound MP4
@@ -94,9 +116,9 @@ export function Exports({
                 )}
                 <button className="button" onClick={() => replace(current)}>
                   <Repeat2 />
-                  Replace music
+                  {verified ? "Replace music" : "Open cut in Studio"}
                 </button>
-                {!albums ? (
+                {!verified ? null : !albums ? (
                   <button className="button" onClick={connect}>
                     <CloudUpload />
                     Connect Immich

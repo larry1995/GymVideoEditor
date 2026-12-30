@@ -2,9 +2,14 @@
 
 import hashlib
 import math
+import os
 import shutil
+import stat
 import subprocess
-from collections.abc import Iterable
+import sys
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
@@ -14,7 +19,11 @@ import numpy.typing as npt
 from pydantic import BaseModel, Field
 
 from . import shared
-from .models import Problem
+from .models import Problem, PublicProblem
+
+if sys.platform == "win32":
+    import _winapi
+    import msvcrt
 
 type Signal = npt.NDArray[np.float32]
 type Curve = npt.NDArray[np.float64]
@@ -48,6 +57,7 @@ class InputFile(NamedTuple):
     digest: str
     name: str
     temp: Path
+    identity: os.stat_result
 
 
 def check_tools() -> None:
@@ -63,10 +73,130 @@ def run(args: list[str], timeout: float) -> bytes:
         result = subprocess.run(args, capture_output=True, timeout=timeout, check=True)
         return result.stdout
     except subprocess.CalledProcessError as exc:
-        detail = exc.stderr.decode("utf-8", "replace")[-1200:].strip()
-        raise Problem(f"{args[0]} exited {exc.returncode}: {detail}") from exc
+        tool = "FFprobe" if args[0] == "ffprobe" else "FFmpeg"
+        raise PublicProblem(
+            f"{tool} failed (exit {exc.returncode}). Check the file is complete and the codec is supported."
+        ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise Problem(f"{args[0]} exceeded {timeout:g} seconds while processing media.") from exc
+        raise PublicProblem(
+            f"Media processing timed out after {timeout:g} seconds. Check the file and retry."
+        ) from exc
+
+
+def open_readonly(name: str, flags: int) -> int:
+    """Hold a Windows read share only, denying writes and renames through the transfer."""
+    if sys.platform == "win32":
+        # FILE_SHARE_READ and FILE_FLAG_OPEN_REPARSE_POINT apply to the actual handle.
+        handle = _winapi.CreateFile(
+            name, _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 0x00200000, 0
+        )
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+    return os.open(name, flags | os.O_NOFOLLOW)
+
+
+@contextmanager
+def staging_directory(directory: Path) -> Iterator[Path]:
+    """Pin the directory itself before validation and until the final write or cleanup."""
+    folder = directory.absolute()
+    handle = None
+    if sys.platform == "win32":
+        # A metadata-only handle does not participate in Windows delete sharing checks.
+        handle = _winapi.CreateFile(
+            str(folder), _winapi.GENERIC_READ, 3, 0, _winapi.OPEN_EXISTING, 0x02200000, 0
+        )
+    try:
+        if folder.is_junction() or folder.is_symlink() or folder.resolve(strict=True) != folder:
+            raise PublicProblem(
+                "Unsafe render or upload location. Check the staging and output folders."
+            )
+        yield folder
+    finally:
+        if sys.platform == "win32" and handle is not None:
+            _winapi.CloseHandle(handle)
+
+
+@contextmanager
+def checked_media(path: Path) -> Iterator[BufferedReader]:
+    """Open the canonical, unlinked file while its parent cannot be exchanged."""
+    with staging_directory(path.parent):
+        if path.is_junction() or path.is_symlink() or path.resolve() != path or not path.is_file():
+            raise PublicProblem("Restore the local media file and retry.")
+        with open(str(path), "rb", opener=open_readonly) as source:
+            info = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or not os.path.samestat(info, path.lstat())
+            ):
+                raise PublicProblem("Media file linked or exchanged. Restore it and retry.")
+            yield source
+
+
+def encode_preview(root: Path, name: str, arguments: list[str], timeout: float) -> Path:
+    """Stage both preview formats privately so FFmpeg never truncates an existing link."""
+    with (
+        staging_directory(root / "incoming") as incoming,
+        staging_directory(root / "previews") as previews,
+    ):
+        output = shared.below(previews, name)
+        temp = incoming / f"{uuid4().hex}{output.suffix}"
+        try:
+            run([*FFMPEG, *LOCAL, *arguments, str(temp)], timeout)
+            temp.replace(output)
+        finally:
+            temp.unlink(missing_ok=True)
+        return output
+
+
+@contextmanager
+def verified_upload(upload: InputFile) -> Iterator[BufferedReader]:
+    """Bind processing to the original file object and bytes received during staging."""
+    with checked_media(upload.temp) as source:
+        if (
+            not os.path.samestat(os.fstat(source.fileno()), upload.identity)
+            or hashlib.file_digest(source, "sha256").hexdigest() != upload.digest
+        ):
+            raise PublicProblem("Staged upload changed. Import the original file again.")
+        source.seek(0)
+        yield source
+
+
+def publish_upload(upload: InputFile, destination: Path) -> None:
+    """Create a name for the pinned file without overwriting any existing original."""
+    with verified_upload(upload) as source, staging_directory(destination.parent):
+        try:
+            destination.hardlink_to(upload.temp)
+        except FileExistsError:
+            with checked_media(destination) as original:
+                if hashlib.file_digest(original, "sha256").hexdigest() != upload.digest:
+                    raise PublicProblem(
+                        "Original differs from the upload. Check the library."
+                    ) from None
+            return
+        info = os.fstat(source.fileno())
+        if info.st_nlink != 2 or not os.path.samestat(info, destination.lstat()):
+            raise PublicProblem("Upload changed during publication. Check the library.")
+
+
+def discard_upload(upload: InputFile) -> None:
+    """Remove only our own staging name, never a replacement left in its place."""
+    with staging_directory(upload.temp.parent):
+        if upload.temp.exists() and os.path.samestat(upload.identity, upload.temp.lstat()):
+            upload.temp.unlink()
+
+
+@contextmanager
+def processing_upload(upload: InputFile) -> Iterator[None]:
+    """Verify before invoking decoders and hold the input stable until processing finishes."""
+    try:
+        with verified_upload(upload):
+            yield
+    finally:
+        discard_upload(upload)
 
 
 def stage(root: Path, name: str, chunks: Iterable[bytes]) -> InputFile:
@@ -81,21 +211,25 @@ def stage_audio(root: Path, name: str, chunks: Iterable[bytes]) -> InputFile:
 
 
 def stage_at(directory: Path, name: str, chunks: Iterable[bytes]) -> InputFile:
-    temp = directory / (uuid4().hex + Path(name).suffix.lower())
     digest = hashlib.sha256()
     complete = False
-    try:
-        with temp.open("xb") as handle:
-            for chunk in chunks:
-                handle.write(chunk)
-                digest.update(chunk)
-            if not handle.tell():
-                raise Problem(f"{name} is empty.")
-        complete = True
-        return InputFile(digest.hexdigest(), Path(name).name, temp)
-    finally:
-        if not complete:
-            temp.unlink(missing_ok=True)
+    with staging_directory(directory) as folder:
+        temp = folder / (uuid4().hex + Path(name).suffix.lower())
+        handle = temp.open("xb")
+        try:
+            with handle:
+                for chunk in chunks:
+                    handle.write(chunk)
+                    digest.update(chunk)
+                if not handle.tell():
+                    raise PublicProblem("The file is empty. Choose a complete recording.")
+                handle.flush()
+                identity = os.fstat(handle.fileno())
+            complete = True
+            return InputFile(digest.hexdigest(), Path(name).name, temp, identity)
+        finally:
+            if not complete:
+                temp.unlink()
 
 
 def probe(path: Path) -> Probe:
@@ -134,7 +268,9 @@ def audio_stream(info: Probe) -> Stream | None:
 def seconds(info: Probe, stream: Stream) -> float:
     duration = stream.duration or info.format.duration
     if not duration or not math.isfinite(duration) or duration <= 0:
-        raise Problem("Cannot read a finite media duration. Verify that the file is complete.")
+        raise PublicProblem(
+            "Cannot read a finite media duration. Verify that the file is complete."
+        )
     return duration
 
 
@@ -161,7 +297,7 @@ def decode_audio(path: Path, limit: float) -> Signal:
     )
     samples = np.frombuffer(pcm, dtype="<f4")
     if not len(samples) or not np.isfinite(samples).all():
-        raise Problem(f"Invalid audio samples in {path.name}. Select a decodable copy.")
+        raise PublicProblem("Invalid audio samples. Select a decodable copy.")
     return samples
 
 

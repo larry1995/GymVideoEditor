@@ -3,7 +3,6 @@
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -15,8 +14,8 @@ from pydantic import ValidationError
 from . import immich
 from .footage import analyze_clip
 from .immich_media import LocalCopy, add_to_album, download, fingerprints, upload_file
-from .jobs import submit_job
-from .models import Job, Key, Missing, Problem, Record
+from .jobs import diagnostic, submit_job
+from .models import Job, Key, Missing, Problem, PublicProblem, Record
 from .pose import Progress
 from .storage import database, find_clip, get_edit, now, save_clip
 
@@ -84,7 +83,7 @@ def original_copy(
     if previous and previous.is_file():
         hashes = fingerprints(previous)
         if hashes.checksum != asset.checksum or hashes.digest != row["digest"]:
-            raise Problem(f"Local original {previous.name} was changed. Check the editor library.")
+            raise PublicProblem("A local original changed. Check the editor library.")
         local = LocalCopy(previous, hashes.digest)
     else:
         local = download(root, client, asset, progress)
@@ -121,10 +120,10 @@ def verify_original(root: Path, asset_id: UUID) -> Verification:
         raise Missing("The editor copy is missing. Sync Gym_Raw or import the video again.")
     asset = immich.inspect_original(client, asset_id)
     if asset.checksum != row["checksum"]:
-        raise Problem("The Immich original changed. Sync or import the video again.")
+        raise PublicProblem("The Immich original changed. Sync or import the video again.")
     hashes = fingerprints(path)
     if hashes.checksum != asset.checksum or hashes.digest != row["digest"]:
-        raise Problem(f"Local media {path.name} failed verification. Keep the Immich original.")
+        raise PublicProblem("Local media failed verification. Keep the Immich original.")
     exif = asset.exifInfo
     return Verification(
         filename=asset.originalFileName,
@@ -154,17 +153,13 @@ def import_video(
 
 
 def deliver_video(
-    root: Path, client: immich.Session, target: Target, progress: Progress
+    root: Path, client: immich.Session, target: Target, bound: immich.Albums, progress: Progress
 ) -> list[str]:
     edit = get_edit(root, target.resource)
-    path = root / "exports" / edit.filename
-    if not path.is_file():
-        raise Missing("This render is missing. Export it again before sending to Immich.")
     progress(0.15, "Checking the finished video in Immich")
-    modified = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
-    asset_id = upload_file(client, path, target.name, edit.created, modified)
+    asset_id = upload_file(root, client, bound, edit)
     progress(0.9, "Adding verified video to Gym_Edited")
-    add_to_album(client, UUID(target.album_id), asset_id)
+    add_to_album(root, client, bound, asset_id)
     return [str(asset_id)]
 
 
@@ -172,17 +167,20 @@ def run_transfer(root: Path, target: Target, progress: Progress) -> list[str]:
     progress(0.01, "Verifying Immich connection")
     client = immich.connect(root)
     if client.base != target.server:
-        raise Problem("The connected Immich server has changed. Reconnect the original server.")
-    if target.album_id:
-        bound = immich.checked_albums(root, client)
-        expected = bound.raw if target.direction == "import" else bound.edited
-        if target.album_id != str(expected):
-            raise Problem(
-                "Training albums changed since this transfer was queued. Recheck the connection."
-            )
+        raise PublicProblem(
+            "The connected Immich server has changed. Reconnect the original server."
+        )
+    if target.direction == "import" and not target.album_id:
+        return import_video(root, client, UUID(target.resource), progress)
+    bound = immich.checked_albums(root, client)
+    expected = bound.raw if target.direction == "import" else bound.edited
+    if target.album_id != str(expected):
+        raise PublicProblem(
+            "Training albums changed since this transfer was queued. Recheck the connection."
+        )
     if target.direction == "import":
         return import_video(root, client, UUID(target.resource), progress)
-    return deliver_video(root, client, target, progress)
+    return deliver_video(root, client, target, bound, progress)
 
 
 def reserve(root: Path, target: Target) -> Reservation:
@@ -330,9 +328,11 @@ def queue_import(root: Path, pool: ThreadPoolExecutor, asset_id: UUID) -> Job:
 
 
 def queue_return(root: Path, pool: ThreadPoolExecutor, edit_id: Key) -> Job:
+    edit = get_edit(root, edit_id)
+    if not edit.sha256:
+        raise PublicProblem("This export predates verification. Render this cut again.")
     client = immich.connect(root)
     bound = immich.checked_albums(root, client)
-    edit = get_edit(root, edit_id)
     return queue(
         root,
         pool,
@@ -350,7 +350,7 @@ def scan(root: Path, pool: ThreadPoolExecutor) -> int:
     """Read only the selected personal input album and record the result of each scan."""
     linked = immich.status(root).albums
     if not linked:
-        raise Problem("Connect your Gym_Raw and Gym_Edited albums before syncing.")
+        raise PublicProblem("Connect your Gym_Raw and Gym_Edited albums before syncing.")
     album_id = str(linked.raw)
     try:
         client = immich.connect(root)
@@ -361,7 +361,7 @@ def scan(root: Path, pool: ThreadPoolExecutor) -> int:
         count = 0
         while True:
             if cursor in seen:
-                raise Problem(f"Immich repeated a page while scanning {immich.RAW_ALBUM}.")
+                raise PublicProblem(f"Immich repeated a page while scanning {immich.RAW_ALBUM}.")
             seen.add(cursor)
             page = immich.search(client, "", cursor, bound.raw)
             for item in page.items:
@@ -371,11 +371,7 @@ def scan(root: Path, pool: ThreadPoolExecutor) -> int:
                 break
             cursor = page.next
     except (Problem, KeyringError, ValidationError) as exc:
-        reason = (
-            str(exc.errors(include_input=False)[:2])
-            if isinstance(exc, ValidationError)
-            else str(exc)
-        )
+        reason = diagnostic(exc)
         with database(root) as db:
             db.execute(
                 "INSERT OR REPLACE INTO immich_scans VALUES(?,?,?,NULL)", (album_id, now(), reason)
@@ -405,7 +401,10 @@ def summary(root: Path) -> Overview:
         automatic=bool(bound and enabled()),
         scanned=latest["checked"] if latest else None,
         found=latest["found"] if latest else None,
-        error=latest["error"] if latest else None,
+        # Older databases can hold raw provider exceptions in the last scan record.
+        error="Scan failed. Check the API key and private albums, then retry."
+        if latest and latest["error"]
+        else None,
         items=[
             Transfer(
                 **{k: r[k] for k in Target.model_fields},

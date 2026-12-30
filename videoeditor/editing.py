@@ -2,14 +2,30 @@
 
 import hashlib
 import math
+import os
+import re
+import stat
 from bisect import bisect_left
+from collections.abc import Iterator
+from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
 
 from .catalog import catalog, track_by_id
 from .footage import plan_cut
-from .media import FFMPEG, LOCAL, audio_stream, probe, run, seconds, video_stream
+from .media import (
+    FFMPEG,
+    LOCAL,
+    audio_stream,
+    open_readonly,
+    probe,
+    run,
+    seconds,
+    staging_directory,
+    video_stream,
+)
 from .models import (
     Aspect,
     AudioAnalysis,
@@ -19,7 +35,7 @@ from .models import (
     Edit,
     Mode,
     Platform,
-    Problem,
+    PublicProblem,
     RenderRequest,
     Sync,
     Track,
@@ -50,6 +66,95 @@ class Version(NamedTuple):
     track: Track | None
     music: Path | None
     sync: Sync
+
+
+class Rendered(NamedTuple):
+    path: Path
+    sha256: str
+
+
+def render_path(folder: Path, filename: str) -> Path:
+    """Allow only direct, unlinked render files under a canonical editor directory."""
+    if (
+        not re.fullmatch(r"[0-9a-f]{32}(?:[0-9a-f]{32})?\.mp4", filename)
+        or folder.is_symlink()
+        or folder.is_junction()
+        or folder.resolve(strict=True) != folder
+    ):
+        raise PublicProblem(
+            "Unsafe render location. Restore the local incoming and exports folders."
+        )
+    path = folder / filename
+    if path.is_symlink() or path.is_junction():
+        raise PublicProblem("Linked exports cannot be used. Render this cut again.")
+    if path.exists():
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or path.resolve(strict=True) != path
+        ):
+            raise PublicProblem("Expected a single regular export file. Render this cut again.")
+    return path
+
+
+def export_path(root: Path, filename: str) -> Path:
+    return render_path(root.resolve() / "exports", filename)
+
+
+@contextmanager
+def staging_file(root: Path, filename: str) -> Iterator[Path]:
+    """Keep the Windows staging directory in place while FFmpeg writes and publishes."""
+    with staging_directory(root.resolve() / "incoming") as folder:
+        temp = render_path(folder, filename)
+        if temp.exists():
+            raise PublicProblem("Staging file already exists. Retry the render.")
+        try:
+            yield temp
+        finally:
+            render_path(folder, filename).unlink(missing_ok=True)
+
+
+def check_open_export(root: Path, path: Path, source: BufferedReader) -> None:
+    info = os.fstat(source.fileno())
+    current = export_path(root, path.name).lstat()
+    if not os.path.samestat(info, current) or info.st_nlink != 1:
+        raise PublicProblem("Export was exchanged. Render this cut again.")
+
+
+@contextmanager
+def verified_export(root: Path, filename: str, digest: str | None) -> Iterator[BufferedReader]:
+    """Keep the verified handle open through delivery. Never trust hashes from legacy files."""
+    if not digest:
+        raise PublicProblem("This export predates verification. Render this cut again.")
+    path = export_path(root, filename)
+    if not path.is_file():
+        raise PublicProblem("Export is missing. Render this cut again.")
+    with open(str(path), "rb", opener=open_readonly) as source:
+        check_open_export(root, path, source)
+        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+            raise PublicProblem(
+                "Export bytes have changed. Restore the file or move it aside and render again."
+            )
+        check_open_export(root, path, source)
+        source.seek(0)
+        yield source
+
+
+def publish_render(root: Path, temp: Path, filename: str) -> Rendered:
+    """Hash the verified renderer output before exposing its final name."""
+    folder = root.resolve() / "incoming"
+    if temp != render_path(folder, temp.name):
+        raise PublicProblem("Expected a local staged render. Render this cut again.")
+    with open(str(temp), "rb", opener=open_readonly) as source:
+        info = os.fstat(source.fileno())
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    with staging_directory(root.resolve() / "exports") as destination:
+        path = render_path(destination, filename)
+        if not os.path.samestat(info, render_path(folder, temp.name).lstat()):
+            raise PublicProblem("Staged render was exchanged. Render this cut again.")
+        temp.replace(path)
+    return Rendered(path, digest)
 
 
 def timestamp(value: float) -> str:
@@ -129,10 +234,10 @@ def synchronize(
     if cue is not None:
         start = round(cue - cut.focus, 4)
         if start < 0:
-            raise Problem(f"Song cue must be at least {focus} to reach the video accent.")
+            raise PublicProblem(f"Song cue must be at least {focus} to reach the video accent.")
         if track.duration is not None and start + cut.duration > track.duration + 0.001:
-            raise Problem(
-                f"The cue leaves too little of {track.title} for the full set. "
+            raise PublicProblem(
+                "The cue leaves too little of this track for the full set. "
                 "Choose an earlier accent or clear the cue for automatic timing."
             )
         accent: float | None = cue
@@ -143,8 +248,8 @@ def synchronize(
     else:
         start, accent, method = 0.0, None, "Unverified timing"
     if mode == "local" and (not audio or start + cut.duration > audio.duration + 0.001):
-        raise Problem(
-            f"{track.title} cannot cover this complete set from {timestamp(start)}. "
+        raise PublicProblem(
+            "This recording cannot cover the entire set from the selected cue. "
             "Pick a longer local track or use social export."
         )
     timing = (
@@ -172,15 +277,15 @@ def synchronize(
 
 def prepare(root: Path, request: RenderRequest, cut: Cut) -> list[Version]:
     if request.mode == "local" and not request.permission:
-        raise Problem("Confirm that you have permission to use the selected audio.")
+        raise PublicProblem("Confirm that you have permission to use the selected audio.")
     if len({c.track_id for c in request.choices}) != len(request.choices):
-        raise Problem("Select each track once per batch.")
+        raise PublicProblem("Select each track once per batch.")
     versions: list[Version] = []
     tracks = catalog(root)
     for choice in request.choices:
         if choice.track_id is None:
             if request.mode != "social":
-                raise Problem("Choose an available local song for a music export.")
+                raise PublicProblem("Choose an available local song for a music export.")
             versions.append(
                 Version(
                     None,
@@ -197,7 +302,7 @@ def prepare(root: Path, request: RenderRequest, cut: Cut) -> list[Version]:
             continue
         track = track_by_id(tracks, choice.track_id)
         if track.blocked:
-            raise Problem(f"{track.title} is blocked. Restore it in preferences before using it.")
+            raise PublicProblem("This track is blocked. Restore it in preferences before using it.")
         path, audio = get_audio(root, track.id) if track.local else (None, None)
         sync = synchronize(cut, track, audio, choice, request.mode, request.platform)
         versions.append(Version(track, path, sync))
@@ -220,10 +325,10 @@ def verify_output(path: Path, duration: float, has_audio: bool) -> None:
     media = probe(path)
     stream = video_stream(media)
     if not stream or stream.codec_name != "h264" or abs(seconds(media, stream) - duration) > 0.15:
-        raise Problem(f"Rendered video duration or codec failed validation for {path.name}.")
+        raise PublicProblem("Rendered video duration or codec failed validation.")
     audio = audio_stream(media)
     if bool(audio) != has_audio or (audio and audio.codec_name != "aac"):
-        raise Problem(f"Rendered audio stream failed validation for {path.name}.")
+        raise PublicProblem("Rendered audio stream failed validation.")
 
 
 def picture_path(root: Path, clip_id: str, cut: Cut, aspect: Aspect) -> Path:
@@ -234,12 +339,26 @@ def picture_path(root: Path, clip_id: str, cut: Cut, aspect: Aspect) -> Path:
 
 
 def picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect) -> Path:
-    result = picture_path(root, clip.id, cut, aspect)
+    return render_picture(root, path, clip, cut, aspect).path
+
+
+def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect) -> Rendered:
+    result = export_path(root, picture_path(root, clip.id, cut, aspect).name)
     if result.exists():
-        verify_output(result, cut.duration, clip.analysis.has_audio)
-        return result
-    temp = root / "incoming" / f"{uuid4().hex}.mp4"
-    try:
+        with database(root) as db:
+            rows = db.execute(
+                "SELECT record FROM edits WHERE clip_id=? ORDER BY rowid DESC", (clip.id,)
+            )
+            for row in rows:
+                prior = Edit.model_validate_json(row[0])
+                if (
+                    prior.original_sha256
+                    and picture_path(root, clip.id, prior.cut, prior.aspect).name == result.name
+                ):
+                    with verified_export(root, result.name, prior.original_sha256):
+                        return Rendered(result, prior.original_sha256)
+        # A render interrupted before the database commit has no trusted cache entry.
+    with staging_file(root, f"{uuid4().hex}.mp4") as temp:
         run(
             [
                 *FFMPEG,
@@ -283,10 +402,7 @@ def picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect) -> Pat
             max(180, cut.duration * 8),
         )
         verify_output(temp, cut.duration, clip.analysis.has_audio)
-        temp.replace(result)
-    finally:
-        temp.unlink(missing_ok=True)
-    return result
+        return publish_render(root, temp, result.name)
 
 
 def mix_filter(has_audio: bool, cut: Cut, start: float, request: RenderRequest) -> str:
@@ -366,7 +482,7 @@ def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Pro
     progress(0.04, "Choosing song offsets")
     versions = prepare(root, request, cut)
     progress(0.12, "Rendering the protected cut")
-    clean = picture(root, path, clip, cut, request.aspect)
+    clean = render_picture(root, path, clip, cut, request.aspect)
     results: list[Edit] = []
     temporary: list[Path] = []
     try:
@@ -380,10 +496,12 @@ def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Pro
             output = clean
             if request.mode == "local":
                 if not version.music:
-                    raise Problem("Cannot mix a recording without local audio.")
-                output = root / "exports" / f"{edit_id}.mp4"
-                temporary.append(output)
-                mix(clean, version.music, output, cut, version.sync.start, clip, request)
+                    raise PublicProblem("Cannot mix a recording without local audio.")
+                with staging_file(root, f"{edit_id}.mp4") as temp:
+                    with verified_export(root, clean.path.name, clean.sha256):
+                        mix(clean.path, version.music, temp, cut, version.sync.start, clip, request)
+                    output = publish_render(root, temp, temp.name)
+                temporary.append(output.path)
             source_url = next((c.url for c in track.sources if c.url), None) if track else None
             if track and track.origin and request.mode == "local":
                 source_url = track.origin.url
@@ -401,7 +519,9 @@ def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Pro
                     cut=cut,
                     sync=version.sync,
                     created=now(),
-                    filename=output.name,
+                    filename=output.path.name,
+                    sha256=output.sha256,
+                    original_sha256=clean.sha256,
                     settings=request.settings,
                     duck=request.mode == "local" and request.duck and clip.analysis.has_audio,
                     music_volume=request.music_volume if request.mode == "local" else 0,
@@ -415,5 +535,5 @@ def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Pro
         temporary.clear()
     finally:
         for incomplete in temporary:
-            incomplete.unlink(missing_ok=True)
+            export_path(root, incomplete.name).unlink(missing_ok=True)
     return [r.id for r in results]

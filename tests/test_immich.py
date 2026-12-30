@@ -5,15 +5,12 @@ This live test sends one original-sound render to Gym_Edited. It never removes s
 
 import os
 import shutil
-from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
 import pytest
-from fastapi.testclient import TestClient
 
 from videoeditor import immich, immich_media, transfers
-from videoeditor.api import create_app
 from videoeditor.models import Job
 from videoeditor.storage import (
     database,
@@ -24,6 +21,7 @@ from videoeditor.storage import (
     update_progress,
 )
 
+from . import studio_client
 from .test_workflow import completed
 
 
@@ -69,7 +67,7 @@ def test_live_immich_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         immich_media.download(tmp_path, client, asset, interrupt)
     partial = immich_media.partial_path(tmp_path, client, asset)
     assert partial.stat().st_size > 0
-    with TestClient(create_app(tmp_path)) as editor:
+    with studio_client(tmp_path) as editor:
         recovered = completed(editor, queued.job)
         assert recovered.status == "done", recovered.message
         assert not partial.exists()
@@ -115,10 +113,9 @@ def test_live_immich_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         )
         pending = transfers.reserve(tmp_path, target)
         update_progress(tmp_path, pending.job.id, 0.15, "Uploading video")
-        modified = datetime.fromtimestamp(output.stat().st_mtime, UTC).isoformat()
-        accepted = immich_media.upload_file(client, output, target.name, edit.created, modified)
+        accepted = immich_media.upload_file(tmp_path, client, albums, edit)
         # Simulate process exit after Immich accepted the bytes but before assigning the album.
-    with TestClient(create_app(tmp_path)) as editor:
+    with studio_client(tmp_path) as editor:
         delivered = completed(editor, pending.job)
         assert delivered.status == "done", delivered.message
         assert delivered.results == (str(accepted),)
@@ -128,4 +125,3 @@ def test_live_immich_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         listed = immich.search(client, returned.originalFileName, None, albums.edited).items
         assert sum(item.id == accepted for item in listed) == 1
         assert returned.checksum == immich_media.fingerprints(output).checksum
-        print(f"Verified Gym_Edited asset {accepted} for {edit.id}")

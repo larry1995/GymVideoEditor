@@ -18,7 +18,7 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
-import { flip, monitor, percent, problem, read, send, upload } from "./api";
+import { downloadFile, flip, monitor, percent, problem, read, send, upload } from "./api";
 import { Dialog } from "./common";
 import { Exports } from "./Exports";
 import { AddMetadata, Browse, TrackDetails } from "./Music";
@@ -224,10 +224,7 @@ function App() {
         if (currentPage() !== "Music") navigate("Studio");
       } else if (kind === "soundtrack") {
         setEditId(results[0]);
-        const download = document.createElement("a");
-        download.href = "/api/exports/" + results[0] + "/download";
-        download.download = "";
-        download.click();
+        downloadFile("/api/exports/" + results[0] + "/download");
         message("配乐视频已生成，可在 Exports 重新下载。");
       } else if (kind === "export") {
         setEditId(results[0]);
@@ -716,4 +713,10 @@ function App() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing app root");
+root.addEventListener("click", (event) => {
+  const link = event.target instanceof Element && event.target.closest<HTMLAnchorElement>("a[download]");
+  if (!link || link.origin !== location.origin || !link.pathname.startsWith("/api/")) return;
+  event.preventDefault();
+  downloadFile(link.pathname);
+});
 createRoot(root).render(<App />);

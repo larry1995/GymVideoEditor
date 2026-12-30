@@ -2,7 +2,10 @@
 setlocal
 cd /d "%~dp0"
 title VideoEditor
-if not exist "web\dist\index.html" (
+set "BUILD_DASHBOARD="
+if not exist "web\dist\index.html" set "BUILD_DASHBOARD=1"
+if not exist "web\dist\studio-worker.js" set "BUILD_DASHBOARD=1"
+if defined BUILD_DASHBOARD (
     if not exist "web\node_modules\.bin\vite.cmd" (
         call npm ci --prefix web --no-audit --no-fund
         if errorlevel 1 goto failed

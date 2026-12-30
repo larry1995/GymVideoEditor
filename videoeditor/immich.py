@@ -9,9 +9,9 @@ from typing import NamedTuple
 from uuid import UUID
 
 import keyring
-from pydantic import BaseModel, HttpUrl, SecretStr, TypeAdapter, ValidationError
+from pydantic import BaseModel, HttpUrl, SecretStr, StrictBool, TypeAdapter, ValidationError
 
-from .models import Problem, Record
+from .models import Problem, PublicProblem, Record
 from .network import request
 
 RAW_ALBUM = "Gym_Raw"
@@ -26,7 +26,7 @@ WIFI_FILE = (
 class Album(BaseModel):
     id: UUID
     albumName: str
-    shared: bool
+    shared: StrictBool
     assetCount: int
 
 
@@ -103,11 +103,11 @@ class Session(NamedTuple):
 def session(config: Connection) -> Session:
     url = config.url
     if url.username or url.password or url.query or url.fragment:
-        raise Problem("Enter the base Immich URL without credentials or query parameters.")
+        raise PublicProblem("Enter the base Immich URL without credentials or query parameters.")
     base = str(url).rstrip("/").removesuffix("/api")
     api_key = config.key.get_secret_value().strip()
-    if not api_key:
-        raise Problem("Provide an Immich API key.")
+    if not api_key or not api_key.isascii() or not api_key.isprintable():
+        raise PublicProblem("Provide a valid Immich API key.")
     return Session(base + "/api", {"x-api-key": api_key})
 
 
@@ -176,29 +176,33 @@ def vault_id(root: Path) -> str:
 def phone_address(root: Path) -> str:
     """Only advertise the private address explicitly bound by the Windows launcher."""
     if status(root).address != MANAGED_ADDRESS or not WIFI_FILE.is_file():
-        raise Problem("Run Start-Immich.cmd on a trusted private Wi-Fi network first.")
+        raise PublicProblem("Run Start-Immich.cmd on a trusted private Wi-Fi network first.")
     try:
         ip = IPv4Address(WIFI_FILE.read_text(encoding="ascii").strip())
     except (ValueError, OSError) as exc:
-        raise Problem("Could not read the Wi-Fi address. Run Start-Immich.cmd again.") from exc
+        raise PublicProblem(
+            "Could not read the Wi-Fi address. Run Start-Immich.cmd again."
+        ) from exc
     if not any(ip in IPv4Network(n) for n in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")):
-        raise Problem("Expected a private Wi-Fi address. Run Start-Immich.cmd again.")
+        raise PublicProblem("Expected a private Wi-Fi address. Run Start-Immich.cmd again.")
     return f"http://{ip}:{MANAGED_PORT}"
 
 
 def connect(root: Path) -> Session:
     current = connection_status(root)
     if current.error:
-        raise Problem(current.error)
+        raise PublicProblem(current.error)
     if not current.address:
-        raise Problem("Connect your Immich server in Preferences first.")
+        raise PublicProblem("Connect your Immich server in Preferences first.")
     api_key = (
         os.environ["IMMICH_API_KEY"]
         if current.environment
         else keyring.get_password(vault_id(root), current.address)
     )
     if not api_key:
-        raise Problem("Immich key missing from the OS credential store. Reconnect in Preferences.")
+        raise PublicProblem(
+            "Immich key missing from the OS credential store. Reconnect in Preferences."
+        )
     return session(Connection(url=HttpUrl(current.address), key=SecretStr(api_key)))
 
 
@@ -212,7 +216,7 @@ def remove_credential(root: Path, address: str) -> None:
 def configure(root: Path, config: Connection) -> Status:
     current = status(root)
     if current.environment:
-        raise Problem(
+        raise PublicProblem(
             "Immich is configured using environment variables. Update those settings to reconnect."
         )
     client = session(config)
@@ -231,7 +235,7 @@ def configure(root: Path, config: Connection) -> Status:
 def disconnect(root: Path) -> Status:
     current = status(root)
     if current.environment:
-        raise Problem("Remove the Immich environment variables to disconnect.")
+        raise PublicProblem("Remove the Immich environment variables to disconnect.")
     if current.address:
         remove_credential(root, current.address)
         (root / "immich-albums.json").unlink(missing_ok=True)
@@ -245,9 +249,11 @@ def list_albums(client: Session) -> list[Album]:
 
 
 def personal_album(items: list[Album], name: str) -> Album | None:
-    selected = [a for a in items if a.albumName == name and not a.shared]
+    selected = [a for a in items if a.albumName == name]
     if len(selected) > 1:
-        raise Problem(f"Multiple personal albums named {name}. Rename the extra albums in Immich.")
+        raise PublicProblem("Multiple training albums have the same name. Rename the extra albums.")
+    if selected and selected[0].shared:
+        raise PublicProblem("A training album is shared. Make both training albums private.")
     return selected[0] if selected else None
 
 
@@ -267,8 +273,10 @@ def bind_albums(root: Path) -> Albums:
     albums = list_albums(client)
     raw = personal_album(albums, RAW_ALBUM)
     edited = personal_album(albums, EDITED_ALBUM)
-    if not raw or not edited:
-        raise Problem(f"Create private {RAW_ALBUM} and {EDITED_ALBUM} albums in Immich first.")
+    if not raw or not edited or raw.id == edited.id:
+        raise PublicProblem(
+            f"Create distinct private {RAW_ALBUM} and {EDITED_ALBUM} albums in Immich first."
+        )
     search(client, "", None, raw.id)
     bound = Albums(raw=raw.id, edited=edited.id, address=client.base.removesuffix("/api"))
     temp = root / "immich-albums.tmp"
@@ -279,15 +287,19 @@ def bind_albums(root: Path) -> Albums:
 
 def checked_albums(root: Path, client: Session) -> Albums:
     selected = status(root).albums
-    if not selected or selected.address + "/api" != client.base:
-        raise Problem("Link your private training albums in Immich settings.")
+    if not selected or selected.raw == selected.edited or selected.address + "/api" != client.base:
+        raise PublicProblem("Link your private training albums in Immich settings.")
     albums = list_albums(client)
     for name, target in ((RAW_ALBUM, selected.raw), (EDITED_ALBUM, selected.edited)):
         item = personal_album(albums, name)
-        if not item or item.id != target:
-            raise Problem(
+        if not item or item.id != target or sum(a.id == target for a in albums) != 1:
+            raise PublicProblem(
                 f"{name} changed, was shared or is missing. Check your private albums and relink."
             )
+    if status(root).albums != selected:
+        raise PublicProblem(
+            "The linked training albums changed during verification. Check Settings."
+        )
     return selected
 
 
@@ -308,10 +320,12 @@ def search(client: Session, query: str, cursor: str | None, album: UUID | None) 
             params["cursor"] = cursor
     else:
         if album:
-            raise Problem(
+            raise PublicProblem(
                 "Album sync needs Immich 3.2 or newer. Older versions support manual selection."
             )
         params["type"] = "VIDEO"
+        if cursor and (not cursor.isdecimal() or len(cursor) > 9):
+            raise PublicProblem("Invalid page. Start a new Immich search.")
         params["page"] = int(cursor) if cursor else 1
         if query:
             params["originalFileName"] = query
@@ -339,5 +353,5 @@ def inspect_original(client: Session, asset_id: UUID) -> Original:
     url = f"{client.base}/assets/{asset_id}"
     asset = Original.model_validate_json(request("GET", url, client.headers, None))
     if asset.id != asset_id or asset.type != "VIDEO" or asset.isTrashed or asset.isOffline:
-        raise Problem("Choose an available, non-trashed Immich video.")
+        raise PublicProblem("Choose an available, non-trashed Immich video.")
     return asset

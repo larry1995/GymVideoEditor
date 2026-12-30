@@ -2,28 +2,36 @@
 
 import asyncio
 import csv
+import hashlib
 import logging
 import os
+import secrets
+import sqlite3
 import sys
-from collections.abc import AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import cache, partial
+from io import BufferedReader
 from pathlib import Path
+from shutil import disk_usage
 from threading import Event, Lock
-from typing import Annotated
+from time import time
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
+from filelock import FileLock, Timeout
 from keyring.errors import KeyringError
-from pydantic import ValidationError
-from starlette.middleware.base import RequestResponseEndpoint
+from pydantic import Field, StrictBool, ValidationError
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import ace, collection, immich, phone, shared, transfers
 from .catalog import (
@@ -44,12 +52,12 @@ from .downloads import (
     lossless_path,
     release_name,
 )
-from .editing import picture_path, render_batch, synchronize
+from .editing import picture_path, render_batch, synchronize, verified_export
 from .footage import plan_cut
-from .jobs import Work, enqueue, ingest_video
+from .jobs import Work, diagnostic, enqueue, ingest_video
 from .library import index_audio, retag
 from .matching import popularity, recommendations, styles
-from .media import FFMPEG, LOCAL, InputFile, check_tools, run, stage, stage_audio
+from .media import FFMPEG, InputFile, check_tools, run, stage, stage_audio
 from .models import (
     AudioAnalysis,
     Choice,
@@ -65,6 +73,7 @@ from .models import (
     Missing,
     Preferences,
     Problem,
+    PublicProblem,
     Record,
     RenderRequest,
     Song,
@@ -72,11 +81,17 @@ from .models import (
     Sync,
     Track,
 )
+from .playback import (
+    PlaybackResponse,
+    PreviewHandles,
+    checked_file,
+    install_playback,
+    music_preview,
+)
 from .pose import Progress
 from .providers import Feed, feeds
 from .storage import (
     Media,
-    audio_digest,
     check_extension,
     clips,
     edits,
@@ -97,6 +112,200 @@ logger = logging.getLogger(__name__)
 DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
 # A browser can close a media range mid-stream. Windows Proactor shutdown then raises 10054.
 SERVER_LOOP = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
+class SystemSettings(Record):
+    """Full PUT payload. Concurrency is a worker limit and reserve_gb is in GiB."""
+
+    concurrency: int = Field(strict=True, ge=1, le=4)
+    encoder: Literal["auto", "cpu", "nvenc", "qsv", "amf"]
+    resolution: Literal["1080p", "4k"]
+    background: StrictBool
+    reserve_gb: int = Field(strict=True, ge=0, le=1024)
+
+
+class SystemStatus(Record):
+    """Disk bytes, working H.264 encoders, configured server ping and FFmpeg subtitle support."""
+
+    free_bytes: int
+    total_bytes: int
+    encoders: tuple[str, ...]
+    immich_online: bool
+    subtitles: bool
+    settings: SystemSettings
+
+
+def system_settings(root: Path) -> SystemSettings:
+    path = root / "system-settings.json"
+    if not path.exists():
+        return SystemSettings(
+            concurrency=1, encoder="auto", resolution="1080p", background=True, reserve_gb=5
+        )
+    return SystemSettings.model_validate_json(path.read_bytes())
+
+
+def available_encoders() -> tuple[str, ...]:
+    """A codec listed by FFmpeg may still lack a matching device or driver."""
+    encoders: list[str] = []
+    for key, codec in (
+        ("cpu", "libx264"),
+        ("nvenc", "h264_nvenc"),
+        ("qsv", "h264_qsv"),
+        ("amf", "h264_amf"),
+    ):
+        try:
+            run(
+                [
+                    *FFMPEG,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=320x240",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    codec,
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                8,
+            )
+        except Problem:
+            logger.info("encoder_probe_failed", extra={"encoder": key})
+        else:
+            encoders.append(key)
+    return tuple(encoders)
+
+
+def replace_record(path: Path, content: bytes) -> None:
+    temp = path.with_name(f"{uuid4().hex}.tmp")
+    try:
+        temp.write_bytes(content)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def launch_code(root: Path, port: int) -> str:
+    """Grant one browser launch via a short-lived proof writable only by the local operator."""
+    root.mkdir(parents=True, exist_ok=True)
+    code = secrets.token_urlsafe(32)
+    replace_record(root / ".studio-launch", hashlib.sha256(f"{port}/{code}".encode()).digest())
+    return code
+
+
+def consume_launch(root: Path, port: int, code: str) -> bool:
+    if len(code) != 43:
+        return False
+    marker = root / ".studio-launch"
+    try:
+        if not 0 <= time() - marker.stat().st_mtime <= 90:
+            return False
+        if not secrets.compare_digest(
+            marker.read_bytes(), hashlib.sha256(f"{port}/{code}".encode()).digest()
+        ):
+            return False
+        marker.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+@contextmanager
+def studio_owner(root: Path) -> Iterator[None]:
+    """Hold a kernel lock from before initialization through the final worker shutdown."""
+    owner = FileLock(root / "studio.lock", timeout=0)
+    try:
+        owner.acquire()
+    except Timeout:
+        raise PublicProblem(
+            "Another VideoEditor owns this data folder. Open the running studio."
+        ) from None
+    try:
+        yield
+    finally:
+        owner.release()
+
+
+def local_requests(app: ASGIApp, session_key: str, playable: Callable[[Request], bool]) -> ASGIApp:
+    """Check credentials before routing. Stream ranges and browser disconnects directly."""
+
+    async def serve(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+        request = Request(scope)
+        headers = request.headers
+        port = scope["server"][1]
+        host = headers.get("host", "").lower()
+        origin = f"http://{host}"
+        path = scope["path"]
+        api = path.startswith("/api/")
+        credential = headers.get("x-videoeditor-session", "")
+
+        def authorized() -> bool:
+            signed_in = secrets.compare_digest(credential.encode(), session_key.encode())
+            if "view" not in request.query_params:
+                return signed_in
+            # Chrome's worker forwards ranges as a fetch with destination "empty".
+            # It must present both the tab credential and the original active grant.
+            destination = headers.get("sec-fetch-dest", "")
+            return (
+                destination in ("", "audio", "video") or (destination == "empty" and signed_in)
+            ) and playable(request)
+
+        async def protected_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                output = MutableHeaders(scope=message)
+                disposition = output.get("content-disposition", "")
+                if disposition.startswith("attachment; filename*="):
+                    suffix = Path(disposition).suffix.lower()
+                    if suffix in {".m4a", ".aac", ".mp3", ".flac", ".wav", ".mp4"}:
+                        output["content-disposition"] = disposition.replace(
+                            "attachment;", f'attachment; filename="VideoEditor{suffix}";', 1
+                        )
+                output["X-Content-Type-Options"] = "nosniff"
+                # WebKit sends Origin: null on same-origin POSTs under no-referrer.
+                output["Referrer-Policy"] = "same-origin"
+                output["X-Frame-Options"] = "DENY"
+                output["Cross-Origin-Resource-Policy"] = "same-origin"
+                if api or path == "/launch":
+                    output["Cache-Control"] = "private, no-store"
+            await send(message)
+
+        if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+            error = JSONResponse({"detail": "Local access only."}, status_code=403)
+        elif len(headers.getlist("host")) != 1 or not any(
+            host == f"{name}:{port}" or (port == 80 and host == name) for name in LOCAL_HOSTS
+        ):
+            error = JSONResponse({"detail": "Invalid local host."}, status_code=400)
+        elif (
+            (
+                (request.method == "POST" or "origin" in headers)
+                and headers.getlist("origin") != [origin]
+            )
+            or any(not value.startswith(origin + "/") for value in headers.getlist("referer"))
+            or (
+                api
+                and path != "/api/health"
+                and any(site != "same-origin" for site in headers.getlist("sec-fetch-site"))
+            )
+        ):
+            error = JSONResponse(
+                {"detail": "Use the local VideoEditor dashboard."}, status_code=403
+            )
+        elif api and path not in ("/api/health", "/api/session") and not authorized():
+            error = JSONResponse(
+                {"detail": "Open VideoEditor.cmd on this PC to sign in."}, status_code=401
+            )
+        else:
+            await app(scope, receive, protected_send)
+            return
+        await error(scope, receive, protected_send)
+
+    return serve
 
 
 class Dashboard(Record):
@@ -128,36 +337,16 @@ def upload_source(root: Path, file: UploadFile, media: Media) -> InputFile:
     return receive(root, name, iter(partial(file.file.read, 1024 * 1024), b""))
 
 
-def music_preview(root: Path, path: Path) -> Path:
-    output = root / "previews" / f"{audio_digest(path)}.mp3"
-    if not output.exists():
-        temp = root / "incoming" / f"{uuid4().hex}.mp3"
-        try:
-            run(
-                [
-                    *FFMPEG,
-                    *LOCAL,
-                    "-i",
-                    str(path),
-                    "-map",
-                    "0:a:0",
-                    "-c:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "160k",
-                    "-map_metadata",
-                    "-1",
-                    str(temp),
-                ],
-                180,
-            )
-            temp.replace(output)
-        finally:
-            temp.unlink(missing_ok=True)
-    return output
-
-
 def create_app(root: Path) -> FastAPI:
+    root = root.resolve()
+    session_key = secrets.token_urlsafe(32)
+    previews = PreviewHandles(root)
+    Preview = Annotated[BufferedReader | None, Depends(previews.read)]
+    login_lock = Lock()
+    encoders = cache(available_encoders)
+    health_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="health")
+    health_lock = Lock()
+    pending: tuple[str, Future[tuple[phone.PingStatus, str]]] | None = None
     media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
     refresh_lock = Lock()
     scan_lock = Lock()
@@ -169,16 +358,47 @@ def create_app(root: Path) -> FastAPI:
     music_retry = Event()
     player = Event()
 
+    def immich_online(address: str | None) -> bool:
+        """Share a single in-flight probe. An offline server must not stall local settings."""
+        nonlocal pending
+        if not address:
+            return False
+        with health_lock:
+            if pending is None or pending[1].done():
+                pending = (address, health_pool.submit(phone.ping, address))
+            target, result = pending
+        if target != address:
+            return False
+        ready, _ = wait((result,), timeout=0.75)
+        return bool(ready) and result.result()[0] == "pong"
+
+    @cache
+    def subtitles_available() -> bool:
+        return b" subtitles " in run([*FFMPEG, "-filters"], 10)
+
     def request_organization() -> None:
         if collection.automatic(root):
             music_wake.set()
 
     def library_status() -> collection.Status:
-        return collection.status(
+        result = collection.status(
             root,
             music_busy.is_set() or music_wake.is_set(),
             collection.NAVIDROME if player.is_set() else None,
         )
+        # Scan history can include FFmpeg stderr and local paths from earlier versions.
+        issues = tuple(
+            collection.Issue(
+                name=Path(issue.name).name,
+                state=issue.state,
+                message="Check the artist and title, then rescan."
+                if issue.state == "review"
+                else "Check the recording and library permissions, then rescan.",
+            )
+            for issue in result.issues
+        )
+        message = "Check the music library and rescan." if result.message else None
+        return result.model_copy(update={"issues": issues, "message": message})
 
     def scheduled_music() -> None:
         request_organization()
@@ -204,7 +424,7 @@ def create_app(root: Path) -> FastAPI:
 
     def update(selected: list[Feed]) -> list[str]:
         if not refresh_lock.acquire(blocking=False):
-            raise Problem("A chart refresh is already running.")
+            raise PublicProblem("A chart refresh is already running.")
         try:
             return refresh(root, selected)
         finally:
@@ -234,45 +454,34 @@ def create_app(root: Path) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         check_tools()
-        initialize(root)
-        transfers.recover(root, media_pool)
-        workers = []
-        if shared.enabled(root):
-            workers.append(asyncio.create_task(asyncio.to_thread(scheduled_music)))
-        if automatic:
-            workers.append(asyncio.create_task(asyncio.to_thread(scheduled_refresh)))
-        if transfers.enabled():
-            workers.append(asyncio.create_task(asyncio.to_thread(scheduled_ingest)))
-        try:
-            yield
-        finally:
-            stop.set()
-            music_wake.set()
-            await asyncio.gather(*workers)
-            media_pool.shutdown(wait=True)
+        with studio_owner(root), media_pool, health_pool, closing(previews):
+            initialize(root)
+            transfers.recover(root, media_pool)
+            workers = []
+            if shared.enabled(root):
+                workers.append(asyncio.create_task(asyncio.to_thread(scheduled_music)))
+            if automatic:
+                workers.append(asyncio.create_task(asyncio.to_thread(scheduled_refresh)))
+            if transfers.enabled():
+                workers.append(asyncio.create_task(asyncio.to_thread(scheduled_ingest)))
+            try:
+                yield
+            finally:
+                stop.set()
+                music_wake.set()
+                await asyncio.gather(*workers)
 
-    app = FastAPI(title="VideoEditor", lifespan=lifespan)
-    app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"]
+    app = FastAPI(
+        title="VideoEditor",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
     )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
     app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
-
-    @app.middleware("http")
-    async def local_requests(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        origin = request.headers.get("origin")
-        if (
-            request.method not in ("GET", "HEAD")
-            and origin
-            and origin != str(request.base_url).rstrip("/")
-        ):
-            return JSONResponse({"detail": "Use the local VideoEditor dashboard."}, status_code=403)
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
-        if request.url.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "private, no-store"
-        return response
+    app.add_middleware(
+        local_requests, session_key=session_key, playable=install_playback(app, previews)
+    )
 
     @app.exception_handler(Missing)
     async def missing(_: Request, exc: Missing) -> JSONResponse:
@@ -281,19 +490,77 @@ def create_app(root: Path) -> FastAPI:
     @app.exception_handler(Problem)
     @app.exception_handler(KeyringError)
     async def invalid(_: Request, exc: Problem | KeyringError) -> JSONResponse:
-        return JSONResponse({"detail": str(exc)}, status_code=422)
+        return JSONResponse({"detail": diagnostic(exc)}, status_code=422)
+
+    @app.exception_handler(OSError)
+    @app.exception_handler(sqlite3.Error)
+    async def storage_error(_: Request, exc: OSError | sqlite3.Error) -> JSONResponse:
+        return JSONResponse({"detail": diagnostic(exc)}, status_code=503)
 
     @app.exception_handler(RequestValidationError)
     @app.exception_handler(ValidationError)
     async def invalid_input(
         _: Request, exc: ValidationError | RequestValidationError
     ) -> JSONResponse:
-        issues = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
-        return JSONResponse({"detail": " · ".join(issues[:3])}, status_code=422)
+        message = (
+            diagnostic(exc)
+            if isinstance(exc, ValidationError)
+            else "Invalid request. Check the required fields and values."
+        )
+        return JSONResponse({"detail": message}, status_code=422)
+
+    @app.get("/launch", include_in_schema=False)
+    def launch() -> HTMLResponse:
+        """The fragment never reaches HTTP logs or a Referer. Remove it before loading the app."""
+        return HTMLResponse("""<!doctype html><meta charset="utf-8"><title>VideoEditor</title>
+<p>Opening VideoEditor…</p><script>
+const [code, page] = location.hash.slice(1).split("/");
+history.replaceState(null, "", "/launch");
+fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
+                       credentials:"omit", mode:"same-origin", redirect:"error"})
+  .then(async response => {
+    const key = response.headers.get("X-VideoEditor-Session");
+    if (!response.ok || !key) throw new Error();
+    sessionStorage.setItem("studio", key);
+    await navigator.serviceWorker.register("/studio-worker.js");
+    await navigator.serviceWorker.ready;
+    location.replace(page === "music" ? "/#music" : "/");
+  }).catch(() => document.querySelector("p").textContent = "Run VideoEditor.cmd again to sign in.");
+</script>""")
+
+    @app.post("/api/session")
+    def login(request: Request) -> Response:
+        """Exchange a one-use launcher code for an origin- and tab-local header credential."""
+        port = request.scope["server"][1]
+        with login_lock:
+            if not consume_launch(root, port, request.headers.get("x-videoeditor-launch", "")):
+                return JSONResponse(
+                    {"detail": "Launch expired. Reopen VideoEditor.cmd."}, status_code=401
+                )
+        return Response(status_code=204, headers={"X-VideoEditor-Session": session_key})
 
     @app.get("/api/health")
     def health() -> PlainTextResponse:
         return PlainTextResponse("VideoEditor")
+
+    @app.get("/api/system")
+    def system() -> SystemStatus:
+        disk = disk_usage(root)
+        address = immich.connection_status(root).address
+        return SystemStatus(
+            free_bytes=disk.free,
+            total_bytes=disk.total,
+            encoders=encoders(),
+            immich_online=immich_online(address),
+            subtitles=subtitles_available(),
+            settings=system_settings(root),
+        )
+
+    @app.put("/api/system")
+    def put_system(value: SystemSettings) -> SystemSettings:
+        """Atomically replace the full settings record and return the saved preferences."""
+        replace_record(root / "system-settings.json", value.model_dump_json().encode())
+        return value
 
     @app.get("/api/studio")
     def studio() -> Dashboard:
@@ -320,7 +587,7 @@ def create_app(root: Path) -> FastAPI:
     @app.post("/api/music/library/scan")
     def scan_music() -> collection.Status:
         if not shared.enabled(root):
-            raise Problem("Enable VIDEOEDITOR_MUSIC_LIBRARY and restart the editor to scan.")
+            raise PublicProblem("Enable VIDEOEDITOR_MUSIC_LIBRARY and restart the editor to scan.")
         music_retry.set()
         music_wake.set()
         return library_status()
@@ -375,11 +642,11 @@ def create_app(root: Path) -> FastAPI:
     ) -> list[str]:
         raw = file.file.read(4_000_001)
         if len(raw) > 4_000_000:
-            raise Problem("Select a CSV smaller than 4 MB.")
+            raise PublicProblem("Select a CSV smaller than 4 MB.")
         try:
             return import_entries(root, parse_csv(raw, source))
         except (UnicodeDecodeError, csv.Error) as exc:
-            raise Problem(f"Use valid UTF-8 CSV: {exc}") from exc
+            raise PublicProblem("Use a valid UTF-8 CSV with correctly quoted fields.") from exc
 
     @app.post("/api/audio")
     def import_audio(file: UploadFile, params: Request) -> Imported:
@@ -388,7 +655,7 @@ def create_app(root: Path) -> FastAPI:
         if link:
             item = track_by_id(catalog(root), link)
             if item.local:
-                raise Problem("This song already has local audio.")
+                raise PublicProblem("This song already has local audio.")
             identity = item
         upload = upload_source(root, file, "audio")
         with import_lock:
@@ -434,10 +701,16 @@ def create_app(root: Path) -> FastAPI:
             filename=release_name(release, edition.format),
         )
 
+    def audio_file(track_id: Key, grant: Preview) -> Iterator[BufferedReader]:
+        if grant is not None:
+            yield grant
+            return
+        with music_preview(root, track_id) as audio:
+            yield audio
+
     @app.get("/api/tracks/{track_id}/audio")
-    def playable(track_id: Key) -> FileResponse:
-        path, _ = get_audio(root, track_id)
-        return FileResponse(music_preview(root, path), media_type="audio/mpeg")
+    def playable(audio: Annotated[BufferedReader, Depends(audio_file)]) -> FileResponse:
+        return PlaybackResponse(audio, None)
 
     @app.get("/api/tracks/{track_id}/cover")
     def album_cover(track_id: Key) -> FileResponse:
@@ -460,13 +733,12 @@ def create_app(root: Path) -> FastAPI:
         )
 
     @app.get("/api/tracks/{track_id}/mp3")
-    def save_mp3(track_id: Key) -> FileResponse:
+    def save_mp3(
+        track_id: Key, audio: Annotated[BufferedReader, Depends(audio_file)]
+    ) -> FileResponse:
         track = track_by_id(catalog(root), track_id)
-        path, _ = get_audio(root, track_id)
         name = shared.component(" - ".join(filter(None, (track.artist, track.title))), 125)
-        return FileResponse(
-            music_preview(root, path), media_type="audio/mpeg", filename=name + ".mp3"
-        )
+        return PlaybackResponse(audio, name + ".mp3")
 
     @app.get("/api/tracks/{track_id}/analysis")
     def audio_analysis(track_id: Key) -> AudioAnalysis:
@@ -477,13 +749,17 @@ def create_app(root: Path) -> FastAPI:
         upload = upload_source(root, file, "video")
         return enqueue(root, media_pool, partial(ingest_video, root, upload))
 
-    @app.get("/api/clips/{clip_id}/preview")
-    def preview(clip_id: Key) -> FileResponse:
+    def clip_file(clip_id: Key, grant: Preview) -> Iterator[BufferedReader]:
+        if grant is not None:
+            yield grant
+            return
         _, clip = get_clip(root, clip_id)
-        path = root / "previews" / f"{clip.id}.mp4"
-        if not path.exists():
-            raise Missing("Preview missing. Reimport the video to restore it.")
-        return FileResponse(path, media_type="video/mp4")
+        with checked_file(root, root / "previews" / f"{clip.id}.mp4") as video:
+            yield video
+
+    @app.get("/api/clips/{clip_id}/preview")
+    def preview(video: Annotated[BufferedReader, Depends(clip_file)]) -> FileResponse:
+        return PlaybackResponse(video, None)
 
     @app.post("/api/clips/{clip_id}/cut")
     def cut(clip_id: Key, settings: CutSettings) -> Cut:
@@ -511,31 +787,35 @@ def create_app(root: Path) -> FastAPI:
     def job(job_id: Key) -> Job:
         return get_job(root, job_id)
 
-    def render_file(edit_id: str) -> Path:
-        path = root / "exports" / get_edit(root, edit_id).filename
-        if not path.is_file():
-            raise Missing("Export file is missing. Render this cut again.")
-        return path
+    def render_file(edit_id: Key, grant: Preview) -> Iterator[BufferedReader]:
+        if grant is not None:
+            yield grant
+            return
+        edit = get_edit(root, edit_id)
+        with verified_export(root, edit.filename, edit.sha256) as video:
+            yield video
 
-    @app.get("/api/exports/{edit_id}/video")
-    def play_edit(edit_id: Key) -> FileResponse:
-        return FileResponse(render_file(edit_id), media_type="video/mp4")
-
-    @app.get("/api/exports/{edit_id}/download")
-    def download_video(edit_id: Key) -> FileResponse:
-        return FileResponse(
-            render_file(edit_id), media_type="video/mp4", filename=f"VideoEditor-{edit_id[:8]}.mp4"
-        )
-
-    @app.get("/api/exports/{edit_id}/original-sound")
-    def download_original_sound(edit_id: Key) -> FileResponse:
+    def original_file(edit_id: Key) -> Iterator[BufferedReader]:
         edit = get_edit(root, edit_id)
         path = picture_path(root, edit.clip_id, edit.cut, edit.aspect)
-        if not path.is_file():
-            raise Missing("Original-sound edit is missing. Render this cut again.")
-        return FileResponse(
-            path, media_type="video/mp4", filename=f"VideoEditor-{edit_id[:8]}-OriginalSound.mp4"
-        )
+        with verified_export(root, path.name, edit.original_sha256) as video:
+            yield video
+
+    @app.get("/api/exports/{edit_id}/video")
+    def play_edit(video: Annotated[BufferedReader, Depends(render_file)]) -> FileResponse:
+        return PlaybackResponse(video, None)
+
+    @app.get("/api/exports/{edit_id}/download")
+    def download_video(
+        edit_id: Key, video: Annotated[BufferedReader, Depends(render_file)]
+    ) -> FileResponse:
+        return PlaybackResponse(video, f"VideoEditor-{edit_id[:8]}.mp4")
+
+    @app.get("/api/exports/{edit_id}/original-sound")
+    def download_original_sound(
+        edit_id: Key, video: Annotated[BufferedReader, Depends(original_file)]
+    ) -> FileResponse:
+        return PlaybackResponse(video, f"VideoEditor-{edit_id[:8]}-OriginalSound.mp4")
 
     @app.get("/api/exports/{edit_id}/sync")
     def sync_sheet(edit_id: Key) -> PlainTextResponse:

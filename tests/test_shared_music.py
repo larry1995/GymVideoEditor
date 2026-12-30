@@ -10,10 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from videoeditor import beetlib, collection, shared
-from videoeditor.api import BrowserTrack, create_app
+from videoeditor.api import BrowserTrack
 from videoeditor.media import run
 from videoeditor.storage import database, get_audio, original_audio
 
+from . import studio_client
 from .media_samples import percussion
 
 
@@ -55,7 +56,7 @@ def test_shared_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     unknown = percussion(tmp_path / "unknown.wav", 96, 20)
     completed_copy(inbox / "unlabeled.wav", unknown.read_bytes())
     completed_copy(inbox / "broken.mp3", b"invalid")
-    with TestClient(create_app(tmp_path)) as client:
+    with studio_client(tmp_path) as client:
         state = scan(client)
         assert (state.ready, state.errors, state.review) == (1, 1, 1)
         assert {e.name for e in state.issues} == {"broken.mp3", "unlabeled.wav"}
@@ -86,7 +87,7 @@ def test_shared_library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         after.unlink()
         with database(tmp_path) as db:
             db.execute("UPDATE music_publications SET state='processing'")
-    with TestClient(create_app(tmp_path)) as client:
+    with studio_client(tmp_path) as client:
         result = scan(client)
         assert result.ready == 1 and not result.issues
         assert len(client.get("/api/tracks").json()) == 1

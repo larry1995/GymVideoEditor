@@ -8,17 +8,15 @@ from scipy.ndimage import gaussian_filter1d, median_filter
 
 from .library import gym_impacts
 from .media import (
-    FFMPEG,
-    LOCAL,
     Curve,
     audio_stream,
     decode_audio,
+    encode_preview,
     probe,
-    run,
     seconds,
     video_stream,
 )
-from .models import Clip, Cut, CutSettings, Exercise, Footage, Problem, Rep
+from .models import Clip, Cut, CutSettings, Exercise, Footage, PublicProblem, Rep
 from .pose import FPS, Progress, Sample, sample_clip
 from .storage import now
 
@@ -251,10 +249,10 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
     info = probe(path)
     video = video_stream(info)
     if not video:
-        raise Problem("No video stream in this file.")
+        raise PublicProblem("No video stream in this file.")
     duration = seconds(info, video)
     if not 0.5 <= duration <= 1800:
-        raise Problem("Select training footage from 0.5 seconds to 30 minutes long.")
+        raise PublicProblem("Select training footage from 0.5 seconds to 30 minutes long.")
     rotation = next((int(str(d["rotation"])) for d in video.side_data_list if "rotation" in d), 0)
     width, height = (video.height, video.width) if rotation % 180 else (video.width, video.height)
     progress(0.05, "Loading local pose model")
@@ -264,12 +262,10 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
     impacts = gym_impacts(decode_audio(path, duration)) if has_audio else ()
     report = describe(samples, duration, width, height, impacts, has_audio)
     progress(0.86, "Preparing a browser preview")
-    proxy = root / "previews" / f"{key}.mp4"
-    run(
+    encode_preview(
+        root,
+        f"{key}.mp4",
         [
-            *FFMPEG,
-            "-y",
-            *LOCAL,
             "-i",
             str(path),
             "-map",
@@ -292,7 +288,6 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
             "+faststart",
             "-map_metadata",
             "-1",
-            str(proxy),
         ],
         max(120, duration * 3),
     )
@@ -305,15 +300,17 @@ def plan_cut(video: Footage, settings: CutSettings) -> Cut:
     manual = settings.keep_start is not None or settings.keep_end is not None
     if manual:
         if settings.keep_start is None or settings.keep_end is None:
-            raise Problem("Supply both boundaries of the complete set.")
+            raise PublicProblem("Supply both boundaries of the complete set.")
         first, last = settings.keep_start, settings.keep_end
         if not 0 <= first < last <= video.duration + 0.001 or last - first < 0.5:
-            raise Problem(
+            raise PublicProblem(
                 "Set boundaries must be inside the video and at least half a second apart."
             )
         for rep in video.reps:
             if first > rep.start + 0.001 or last < rep.end - 0.001:
-                raise Problem("The selected range would remove part of a detected repetition.")
+                raise PublicProblem(
+                    "The selected range would remove part of a detected repetition."
+                )
         note = "Your marked range is protected."
     elif video.trim_basis == "pose":
         first, last = 0.0, video.duration
@@ -323,9 +320,9 @@ def plan_cut(video: Footage, settings: CutSettings) -> Cut:
         note = video.note
     focus = settings.focus if settings.focus is not None else video.focus
     if focus >= video.duration:
-        raise Problem("Place the accent before the end of the clip.")
+        raise PublicProblem("Place the accent before the end of the clip.")
     if manual and not first <= focus <= last:
-        raise Problem("Move the accent inside the protected set.")
+        raise PublicProblem("Move the accent inside the protected set.")
     first, last = min(first, focus), max(last, focus)
     target = settings.target or video.duration
     length = min(video.duration, max(target, last - first))
@@ -342,5 +339,6 @@ def plan_cut(video: Footage, settings: CutSettings) -> Cut:
         focus_kind="Your accent" if settings.focus is not None else video.focus_kind,
         accents=tuple(round(t - start, 3) for t in accents if start <= t <= start + length),
         note=note,
-        picture_version=2,
+        # Keep unverifiable legacy pictures intact when a user renders the same cut again.
+        picture_version=3,
     )

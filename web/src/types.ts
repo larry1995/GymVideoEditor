@@ -176,6 +176,8 @@ export interface Matches {
 }
 export interface Edit {
   id: string;
+  sha256: string | null;
+  original_sha256: string | null;
   clip_id: string;
   track_id: string | null;
   title: string | null;

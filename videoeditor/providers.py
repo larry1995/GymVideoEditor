@@ -144,13 +144,13 @@ def itunes_chart(url: str) -> list[Entry]:
 def shazam_entries(raw: bytes, url: HttpUrl | None) -> list[Entry]:
     rows = raw.decode("utf-8-sig").strip().splitlines()
     if len(rows) < 3 or rows[1] != "Rank,Artist,Title":
-        raise Problem(f"Unexpected Shazam CSV header: {raw[:140]!r}")
+        raise Problem("Unexpected Shazam CSV header. Expected Rank,Artist,Title.")
     # Shazam's downloadable CSV uses unescaped quotes inside some titles.
     entries: list[Entry] = []
     for line in rows[2:]:
         parsed = re.fullmatch(r'(\d+),"(.*?)","(.*)"', line)
         if not parsed:
-            raise Problem(f"Unexpected Shazam row: {line[:140]}")
+            raise Problem("Unexpected Shazam row. Check the CSV format.")
         rank, artist, title = parsed.groups()
         entries.append(
             Entry(
@@ -200,7 +200,7 @@ def playlist(identifier: str) -> list[Entry]:
     seen: set[str] = set()
     while link:
         if link in seen or link.split("?")[0] != path:
-            raise Problem(f"Unexpected playlist pagination for {identifier}: {link}")
+            raise Problem("Unexpected playlist pagination. Check the provider format.")
         seen.add(link)
         raw = request(
             "GET", base + link, {"Authorization": "Bearer " + os.environ["APPLE_MUSIC_TOKEN"]}, None
@@ -356,7 +356,7 @@ def billboard_chart() -> list[Entry]:
         or chart.location != "US"
         or not re.fullmatch(r"(?:the )?(?:billboard )?hot 100", chart.chart_name, re.I)
     ):
-        raise Problem(f"Configured Luminate chart is not the US Hot 100: {chart.chart_name}")
+        raise Problem("Configured Luminate chart is not the US Hot 100.")
     entries: list[Entry] = []
     for item in chart.ranking:
         url = f"{api}/songs/{quote(item.id, safe='')}?id_type=luminate"

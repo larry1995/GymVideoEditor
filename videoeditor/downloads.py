@@ -9,8 +9,8 @@ import httpx2 as httpx
 from . import shared
 from .catalog import catalog, track_by_id
 from .library import index_audio
-from .media import InputFile, stage_audio
-from .models import Problem, Track
+from .media import InputFile, discard_upload, stage_audio
+from .models import Problem, PublicProblem, Track
 from .network import retry_read
 from .pose import Progress
 from .releases import BY_ID, LosslessEdition, Release, audio_url, lossless_url, origin
@@ -96,7 +96,7 @@ def verified_asset(root: Path, release: Release, asset: Asset) -> InputFile:
             f"Music download at {page} failed ({type(exc).__name__}). Retry the track."
         ) from None
     if upload.digest != asset.sha256:
-        upload.temp.unlink()
+        discard_upload(upload)
         raise Problem(
             f"The {asset.format} for {release.song.title} differs from the reviewed recording. Check the release page."
         )
@@ -119,9 +119,9 @@ def verified_lossless(root: Path, release: Release, edition: LosslessEdition) ->
 def checked_release(track: Track) -> Release:
     release = BY_ID.get(track.id)
     if track.blocked:
-        raise Problem("Unblock this song before downloading it.")
+        raise PublicProblem("Unblock this song before downloading it.")
     if not release or not (track.download or track.origin):
-        raise Problem(
+        raise PublicProblem(
             "No full track download is available here. Import permitted audio or use a social export."
         )
     return release
@@ -130,16 +130,16 @@ def checked_release(track: Track) -> Release:
 def checked_lossless(root: Path, track: Track) -> tuple[Release, LosslessEdition]:
     release = checked_release(track)
     if not release.lossless or not track.lossless:
-        raise Problem("There is no verified lossless download for this recording.")
+        raise PublicProblem("There is no verified lossless download for this recording.")
     if track.local and not track.lossless.local and not shared.enabled(root):
-        raise Problem("Enable the shared music library before upgrading an existing MP3.")
+        raise PublicProblem("Enable the shared music library before upgrading an existing MP3.")
     return release, release.lossless
 
 
 def lossless_path(root: Path, edition: LosslessEdition) -> Path:
     path = shared.below(root / "audio", f"{edition.sha256}.{edition.format.lower()}")
     if not verified_music_file(path, edition.sha256):
-        raise Problem(
+        raise PublicProblem(
             f"Missing or changed {edition.format}. Restore the verified lossless download."
         )
     return path
@@ -164,7 +164,7 @@ def download_track(root: Path, key: str, progress: Progress) -> list[str]:
     if track.local:
         return [key]
     if not track.download:
-        raise Problem("Restore the original format or rescan your organized library.")
+        raise PublicProblem("Restore the original format or rescan your organized library.")
     progress(0.08, "Checking the publisher’s download page")
     return import_release(root, key, release, verified_file(root, release), progress)
 
@@ -176,9 +176,9 @@ def import_release(
         progress(0.58, "Full track verified · analyzing rhythm and energy")
         result = index_audio(root, upload, release.song, origin(release))
         if result.id != key:
-            raise Problem(
+            raise PublicProblem(
                 "This recording is already indexed with different tags. Check your local library."
             )
         return [result.id]
     finally:
-        upload.temp.unlink(missing_ok=True)
+        discard_upload(upload)

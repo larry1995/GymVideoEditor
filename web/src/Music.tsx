@@ -1,3 +1,4 @@
+import { StudioAudio } from "./Playback";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowRight,
@@ -370,7 +371,7 @@ function AudioDetails({ track }: { track: Track }) {
             onSeek={(v) => seek(v * analysis.duration)}
             label="Energy and drop markers"
           />
-          <audio
+          <StudioAudio
             ref={audio}
             controls
             preload="metadata"

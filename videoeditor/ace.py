@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, HttpUrl, TypeAdapter
 
 from .library import index_audio
 from .media import stage
-from .models import Name, Problem, Record, Song
+from .models import Name, PublicProblem, Record, Song
 from .network import request
 from .pose import Progress
 
@@ -39,7 +39,7 @@ class Output(BaseModel):
 
 def generate(root: Path, options: Generate, progress: Progress) -> str:
     if not os.getenv("ACE_STEP_URL"):
-        raise Problem("ACE-Step is disabled. Configure a local ACE_STEP_URL first.")
+        raise PublicProblem("ACE-Step is disabled. Configure a local ACE_STEP_URL first.")
     address = HttpUrl(os.environ["ACE_STEP_URL"])
     if (
         address.host not in ("127.0.0.1", "localhost", "[::1]")
@@ -47,7 +47,7 @@ def generate(root: Path, options: Generate, progress: Progress) -> str:
         or address.username
         or address.password
     ):
-        raise Problem("Only a local ACE-Step server is supported.")
+        raise PublicProblem("Only a local ACE-Step server is supported.")
     base = str(address).rstrip("/")
     headers = {"Content-Type": "application/json"}
     if os.getenv("ACE_STEP_API_KEY"):
@@ -75,13 +75,19 @@ def generate(root: Path, options: Generate, progress: Progress) -> str:
         )
         item = next((s for s in response.data if s.task_id == task), None)
         if not item:
-            raise Problem(f"ACE-Step did not return the requested task {task}.")
+            raise PublicProblem(
+                "ACE-Step did not return the requested task. Check the local service."
+            )
         if item.status == 2:
-            raise Problem(f"ACE-Step task {task} failed: {str(item.result)[:250]}")
+            raise PublicProblem(
+                "ACE-Step generation failed. Check the local service and generation settings."
+            )
         if item.status == 1 and item.result:
             files = TypeAdapter(list[Output]).validate_json(item.result)
             if not files or not files[0].file.startswith("/v1/audio?"):
-                raise Problem(f"ACE-Step task {task} returned no supported audio URL.")
+                raise PublicProblem(
+                    "ACE-Step returned no supported audio URL. Check the service version."
+                )
             progress(0.8, "Analyzing generated audio")
             audio = request("GET", base + files[0].file, headers, None)
             staged = stage(root, f"ACE-Step {task[:8]}.flac", (audio,))
@@ -89,4 +95,4 @@ def generate(root: Path, options: Generate, progress: Progress) -> str:
                 root, staged, Song(title=f"Generated {task[:8]}", artist="ACE-Step"), None
             ).id
         progress(0.3, "Generating instrumental on local ACE-Step")
-    raise Problem(f"ACE-Step task {task} still pending after 15 minutes.")
+    raise PublicProblem("ACE-Step was still pending after 15 minutes. Check the local service.")

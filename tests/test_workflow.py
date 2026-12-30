@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from videoeditor.api import BrowserTrack, Dashboard, Imported, create_app
+from videoeditor.api import BrowserTrack, Dashboard, Imported
 from videoeditor.editing import choose_accent, mix, picture, picture_path
 from videoeditor.footage import describe, plan_cut
 from videoeditor.media import RATE, Signal, decode_audio, probe, run, video_stream
@@ -28,6 +28,7 @@ from videoeditor.pose import FPS, Joints, Sample
 from videoeditor.rhythm import analyze_audio
 from videoeditor.storage import edits
 
+from . import studio_client
 from .media_samples import percussion, video
 
 
@@ -151,7 +152,7 @@ def test_protected_cut_and_silent_tail(tmp_path: Path) -> None:
 
 def test_audio_formats_and_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VIDEOEDITOR_REFRESH", "off")
-    with TestClient(create_app(tmp_path)) as client:
+    with studio_client(tmp_path) as client:
         base = percussion(tmp_path / "Test signal - Pulse.wav", 120, 96)
         seen: set[str] = set()
         for extension in ("wav", "flac", "m4a", "mp3", "aac"):
@@ -214,7 +215,7 @@ def test_match_mix_and_clean_export(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     if local_model.is_file():
         (tmp_path / "models").mkdir()
         shutil.copyfile(local_model, tmp_path / "models" / local_model.name)
-    with TestClient(create_app(tmp_path)) as client:
+    with studio_client(tmp_path) as client:
         media = video(tmp_path / "motion.mp4")
         upload = {"file": (media.name, media.read_bytes())}
         pending = Job.model_validate(

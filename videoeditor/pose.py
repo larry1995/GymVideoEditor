@@ -4,7 +4,6 @@ import hashlib
 import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from tempfile import TemporaryFile
 from typing import NamedTuple, Protocol
 from uuid import uuid4
 
@@ -13,7 +12,7 @@ import numpy as np
 import numpy.typing as npt
 
 from .media import FFMPEG, LOCAL, Curve
-from .models import Problem
+from .models import PublicProblem
 from .network import fetch
 
 FPS = 8
@@ -53,7 +52,9 @@ def pose_model(root: Path) -> bytes:
     cached = root / "models" / "pose_landmarker_lite.task"
     content = cached.read_bytes() if cached.exists() else fetch(MODEL_URL)
     if hashlib.sha256(content).hexdigest() != MODEL_HASH:
-        raise Problem(f"Pose model checksum mismatch. Verify or remove {cached} and retry.")
+        raise PublicProblem(
+            "Pose model checksum mismatch. Verify the cached model before retrying."
+        )
     if not cached.exists():
         partial = cached.with_suffix(f".{uuid4().hex}.tmp")
         partial.write_bytes(content)
@@ -83,21 +84,19 @@ def frames(path: Path) -> Iterator[Frame]:
         "rawvideo",
         "pipe:1",
     ]
-    with (
-        TemporaryFile() as errors,
-        subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors) as process,
-    ):
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         if process.stdout is None:
-            raise Problem("Cannot read the FFmpeg frame stream.")
+            raise PublicProblem("Cannot read the FFmpeg frame stream.")
         try:
             while chunk := process.stdout.read(frame_size):
                 if len(chunk) != frame_size:
-                    raise Problem(f"Incomplete video frame while decoding {path.name}.")
+                    raise PublicProblem(
+                        "Incomplete video frame. Check the recording and reimport it."
+                    )
                 yield np.frombuffer(chunk, np.uint8).reshape(SIZE, SIZE, 3)
             if process.wait(timeout=30):
-                errors.seek(0)
-                raise Problem(
-                    f"Video decoding failed: {errors.read(700).decode('utf8', 'replace')}"
+                raise PublicProblem(
+                    f"Video decoding failed (FFmpeg exit {process.returncode}). Check that the recording is complete."
                 )
         finally:
             if process.poll() is None:
@@ -166,5 +165,5 @@ def sample_clip(
             if i % 16 == 0:
                 progress(min(0.78, 0.08 + 0.7 * i / (duration * FPS)), "Tracking the lift")
     if not result:
-        raise Problem("No video frames found. Choose a longer recording.")
+        raise PublicProblem("No video frames found. Choose a longer recording.")
     return result

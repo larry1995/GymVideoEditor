@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from . import beetlib, shared
 from .library import index_recording, tags_from
-from .media import InputFile, stage_audio
+from .media import InputFile, discard_upload, stage_audio
 from .models import MusicSource, Problem, Song
 from .releases import RELEASES, origin
 from .storage import SUFFIXES, database, now
@@ -108,7 +108,7 @@ def consume(root: Path, key: str, version: str, lock: Lock) -> Incoming:
             key, version, "duplicate" if result.duplicate else "ready", upload.digest, None
         )
     finally:
-        upload.temp.unlink(missing_ok=True)
+        discard_upload(upload)
 
 
 def due(row: sqlite3.Row, retry_before: datetime) -> bool:

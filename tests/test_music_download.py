@@ -5,15 +5,14 @@ import os
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
-from videoeditor.api import create_app
 from videoeditor.catalog import catalog, refresh
 from videoeditor.models import Job
 from videoeditor.providers import feeds
 from videoeditor.releases import BY_ID
 from videoeditor.storage import get_audio
 
+from . import studio_client
 from .test_shared_music import scan
 from .test_workflow import completed
 
@@ -27,7 +26,7 @@ def test_music_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("VIDEOEDITOR_MUSIC_LIBRARY", "on")
     monkeypatch.setenv("VIDEOEDITOR_MUSIC_AUTOSCAN", "off")
     monkeypatch.setenv("VIDEOEDITOR_MUSICBRAINZ", "off")
-    with TestClient(create_app(tmp_path)) as client:
+    with studio_client(tmp_path) as client:
         entry = {
             "song": {"artist": "Nine Inch Nails", "title": "Discipline"},
             "listing": {"platform": "the-slip", "url": "https://www.nin.com/music/the-slip/"},
@@ -90,7 +89,7 @@ def test_music_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         flac = client.get(f"/api/tracks/{direct.id}/original").raise_for_status()
         assert flac.headers["content-type"] == "audio/flac"
         assert len(list((tmp_path / "audio").iterdir())) == len(sources) + 2
-    with TestClient(create_app(tmp_path)):
+    with studio_client(tmp_path):
         downloaded = [track for track in catalog(tmp_path) if track.local]
         assert len(downloaded) == len(sources) + 1
         assert sum(1 for t in downloaded if t.lossless and t.lossless.local) == 2

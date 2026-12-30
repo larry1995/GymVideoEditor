@@ -21,6 +21,7 @@ from .models import (
     Missing,
     Preferences,
     Problem,
+    PublicProblem,
     Song,
 )
 
@@ -191,7 +192,7 @@ def recording_digest(path: Path, revision: tuple[int, int, int, int]) -> str:
 def audio_digest(path: Path) -> str:
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
-        raise Problem("Expected a regular audio file.")
+        raise PublicProblem("Expected a regular audio file.")
     return recording_digest(path, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
@@ -201,7 +202,9 @@ def verified_music_file(path: Path, digest: str) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        raise Problem(f"Could not read the recording {path.name}: {exc.strerror}") from exc
+        raise PublicProblem(
+            "Could not read the recording. Check the file and permissions."
+        ) from exc
 
 
 def verified_copy(root: Path, file: str, sha256: str) -> Path | None:
@@ -219,7 +222,7 @@ def original_audio(root: Path, song_id: str) -> tuple[Path, AudioAnalysis]:
     if not row or not (root / row["path"]).is_file():
         raise Missing("No local audio. Import a permitted copy or use social export.")
     if not verified_music_file(root / row["path"], row["digest"]):
-        raise Problem("The original recording has changed. Restore it or use social export.")
+        raise PublicProblem("The original recording has changed. Restore it or use social export.")
     return root / row["path"], AudioAnalysis.model_validate_json(row["analysis"])
 
 
@@ -243,7 +246,7 @@ def get_audio(root: Path, song_id: str) -> tuple[Path, AudioAnalysis]:
         return path, analysis
     tagged = verified_copy(root, copy.file, copy.sha256)
     if tagged is None:
-        raise Problem(
+        raise PublicProblem(
             "The organized music file changed or is missing. Scan the music library again."
         )
     return tagged, copy.analysis or analysis
@@ -322,5 +325,5 @@ def check_extension(name: str, media: Media) -> str:
     extension = Path(name).suffix.lower()
     if extension not in SUFFIXES[media]:
         supported = ", ".join(sorted(SUFFIXES[media]))
-        raise Problem(f"Unsupported {media} file {name!r}. Choose one of {supported}.")
+        raise PublicProblem(f"Unsupported {media} file. Choose one of {supported}.")
     return extension

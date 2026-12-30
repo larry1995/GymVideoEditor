@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from shutil import disk_usage
 from typing import Literal, NamedTuple
@@ -15,9 +15,10 @@ from uuid import UUID
 import httpx2 as httpx
 from pydantic import BaseModel, TypeAdapter
 
-from .immich import Original, Session, inspect_original
-from .models import Problem
-from .network import request, retry_read
+from .editing import check_open_export, verified_export
+from .immich import Albums, Original, Session, checked_albums, inspect_original
+from .models import Edit, PublicProblem
+from .network import direct, network_errors, request, retry_read
 from .pose import Progress
 from .storage import check_extension, find_clip
 
@@ -82,40 +83,33 @@ def resume_stream(client: Session, asset: Original, part: Path, progress: Progre
     headers = {**client.headers, "Accept-Encoding": "identity"}
     if offset:
         headers["Range"] = f"bytes={offset}-"
-    with httpx.stream("GET", url, headers=headers, timeout=90) as response:
+    with direct(httpx.Request("GET", url, headers=headers), 90) as response:
         if response.status_code == 416 and offset:
             # A full but corrupt partial must never be appended to.
             part.unlink()
-            raise httpx.ReadError(
-                f"Immich rejected byte {offset} for {asset.id}. Restarting at zero."
-            )
+            raise httpx.ReadError("Immich rejected the partial download. Restarting at zero.")
         if not response.is_success:
-            response.read()
             response.raise_for_status()
         if response.status_code == 206:
             span = re.fullmatch(
                 r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", "")
             )
             if not span or int(span[1]) != offset or int(span[2]) + 1 != int(span[3]):
-                raise Problem(f"Invalid Immich Content-Range for {asset.id} at byte {offset}.")
+                raise PublicProblem("Invalid Immich Content-Range. Check the server and retry.")
             total = int(span[3])
         elif response.status_code == 200:
             if offset:
-                logger.warning(
-                    "range_not_supported", extra={"asset_id": str(asset.id), "offset": offset}
-                )
+                logger.warning("range_not_supported", extra={"offset": offset})
             offset = 0
             total = int(response.headers.get("Content-Length", "0"))
         else:
-            raise Problem(
-                f"Unexpected original response for {asset.id}: HTTP {response.status_code}."
-            )
+            raise PublicProblem(f"Unexpected original response. HTTP {response.status_code}.")
         available = disk_usage(part.parent).free
         if not offset and part.exists():
             available += part.stat().st_size
         if total - offset > available:
-            raise Problem(
-                f"Insufficient space for {asset.originalFileName}. "
+            raise PublicProblem(
+                "Insufficient space for this original. "
                 f"Free at least {total - offset - available:,} more bytes before retrying."
             )
         received = offset
@@ -131,9 +125,7 @@ def resume_stream(client: Session, asset: Original, part: Path, progress: Progre
             output.flush()
             os.fsync(output.fileno())
         if total and total != received:
-            raise httpx.ReadError(
-                f"Short Immich response for {asset.id}: {received} of {total} bytes."
-            )
+            raise httpx.ReadError("Incomplete Immich original.")
 
 
 def download(root: Path, client: Session, asset: Original, progress: Progress) -> LocalCopy:
@@ -146,22 +138,16 @@ def download(root: Path, client: Session, asset: Original, progress: Progress) -
         hashes = fingerprints(part)
         if hashes.checksum != asset.checksum:
             part.unlink()
-            raise httpx.ReadError(f"Original checksum mismatch on Immich asset {asset.id}.")
+            raise httpx.ReadError("Immich original checksum mismatch.")
         return hashes
 
-    try:
-        hashes = retry_read(attempt, f"{client.base}/assets/{asset.id}/original")
-    except httpx.HTTPStatusError as exc:
-        raise Problem(
-            f"Immich original {asset.id}, HTTP {exc.response.status_code}: {exc.response.text[:200]}"
-        ) from exc
-    except httpx.TransportError as exc:
-        raise Problem(f"Immich original {asset.id} could not be verified: {exc}") from exc
+    with network_errors("Immich original download"):
+        hashes = retry_read(attempt, "Immich original")
     previous = find_clip(root, hashes.digest)
     path = previous[0] if previous else root / "video" / (hashes.digest + suffix)
     if path.exists():
         if fingerprints(path) != hashes:
-            raise Problem(f"An existing editor copy failed verification: {path.name}.")
+            raise PublicProblem("An existing editor copy failed verification. Check the library.")
         part.unlink()
     else:
         modified = datetime.fromisoformat(asset.fileModifiedAt).timestamp()
@@ -180,60 +166,75 @@ def remote_duplicate(client: Session, checksum: str) -> UUID | None:
     )
     decisions = Decisions.model_validate_json(response).results
     if len(decisions) != 1 or decisions[0].id != "edit":
-        raise Problem("Immich returned an unexpected checksum lookup. Upload stopped.")
+        raise PublicProblem("Immich returned an unexpected checksum lookup. Upload stopped.")
     decision = decisions[0]
     if decision.action == "accept":
         return None
     if decision.isTrashed:
-        raise Problem("This exact video is in Immich trash. Restore it in Immich before retrying.")
+        raise PublicProblem(
+            "This exact video is in Immich trash. Restore it in Immich before retrying."
+        )
     if decision.reason != "duplicate" or not decision.assetId:
-        raise Problem(f"Immich rejected this video during checksum lookup: {decision.reason}.")
+        raise PublicProblem("Immich rejected this video during checksum lookup. Check permissions.")
     return decision.assetId
 
 
-def upload_file(client: Session, path: Path, filename: str, created: str, modified: str) -> UUID:
-    """A failed upload restarts only after checking whether Immich accepted the prior request."""
-    checksum = fingerprints(path).checksum
-    media_type = "video/quicktime" if path.suffix.lower() == ".mov" else "video/mp4"
-    url = client.base + "/assets"
-    fields = {"fileCreatedAt": created, "fileModifiedAt": modified, "filename": filename}
-
-    def attempt() -> UUID:
-        existing = remote_duplicate(client, checksum)
-        if existing:
-            return existing
-        with path.open("rb") as stream:
-            response = httpx.post(
-                url,
-                headers={**client.headers, "x-immich-checksum": checksum},
-                data=fields,
-                files={"assetData": (filename, stream, media_type)},
-                timeout=180,
-            )
-            return Uploaded.model_validate_json(response.raise_for_status().content).id
-
-    try:
-        found = retry_read(attempt, url)
-    except httpx.HTTPStatusError as exc:
-        raise Problem(
-            f"Immich upload {filename}, HTTP {exc.response.status_code}: {exc.response.text[:240]}"
-        ) from exc
-    except httpx.TransportError as exc:
-        raise Problem(f"Could not transfer {filename} to Immich: {exc}") from exc
-    if inspect_original(client, found).checksum != checksum:
-        raise Problem(f"Immich upload {found} did not match the local checksum.")
-    return found
+def require_destination(root: Path, client: Session, albums: Albums) -> None:
+    if checked_albums(root, client) != albums:
+        raise PublicProblem("Training albums changed. Check the private albums before retrying.")
 
 
-def add_to_album(client: Session, album: UUID, asset: UUID) -> None:
-    response = request(
-        "PUT",
-        f"{client.base}/albums/{album}/assets",
-        {**client.headers, "Content-Type": "application/json"},
-        json.dumps({"ids": [str(asset)]}).encode(),
-    )
+def upload_file(root: Path, client: Session, albums: Albums, edit: Edit) -> UUID:
+    """Retry via the queue only. Check for a prior acceptance before any new upload."""
+    filename = f"VideoEditor-{edit.id[:12]}.mp4"
+    with verified_export(root, edit.filename, edit.sha256) as source:
+        info = os.fstat(source.fileno())
+        checksum = base64.b64encode(hashlib.file_digest(source, hashlib.sha1).digest()).decode(
+            "ascii"
+        )
+        source.seek(0)
+        found = remote_duplicate(client, checksum)
+        if found is None:
+            fields = {
+                "fileCreatedAt": edit.created,
+                "fileModifiedAt": datetime.fromtimestamp(info.st_mtime, UTC).isoformat(),
+                "filename": filename,
+            }
+            require_destination(root, client, albums)
+            check_open_export(root, root / "exports" / edit.filename, source)
+            if os.fstat(source.fileno()).st_mtime_ns != info.st_mtime_ns:
+                raise PublicProblem("Export changed before upload. Render this cut again.")
+            with network_errors("Immich upload"):
+                upload = httpx.Request(
+                    "POST",
+                    client.base + "/assets",
+                    headers={**client.headers, "x-immich-checksum": checksum},
+                    data=fields,
+                    files={"assetData": (filename, source, "video/mp4")},
+                )
+                with direct(upload, 180) as response:
+                    found = Uploaded.model_validate_json(response.raise_for_status().read()).id
+        if inspect_original(client, found).checksum != checksum:
+            raise PublicProblem("Immich upload did not match the local checksum. Check the server.")
+        return found
+
+
+def add_to_album(root: Path, client: Session, albums: Albums, asset: UUID) -> None:
+    def link() -> bytes:
+        require_destination(root, client, albums)
+        update = httpx.Request(
+            "PUT",
+            f"{client.base}/albums/{albums.edited}/assets",
+            headers=client.headers,
+            json={"ids": [str(asset)]},
+        )
+        with direct(update, 25) as result:
+            return result.raise_for_status().read()
+
+    with network_errors("Immich album update"):
+        response = retry_read(link, "Immich album update")
     entries = TypeAdapter(list[Added]).validate_json(response)
     if len(entries) != 1 or entries[0].id != asset:
-        raise Problem(f"Immich did not confirm that asset {asset} was added to album {album}.")
+        raise PublicProblem("Immich did not confirm the album update. Check the destination.")
     if not entries[0].success and entries[0].error != "duplicate":
-        raise Problem(f"Could not add asset {asset} to album {album}: {entries[0].error}.")
+        raise PublicProblem("Could not update Gym_Edited. Check the album permissions.")
