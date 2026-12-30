@@ -49,6 +49,8 @@ For every native review round, the official reviewer alerts ve-lead with VE_DIFF
 
 ## Safe interruption
 
+The integration checkout belongs to Orchestra during a branch check. Before any separate operator edit or commit, confirm the `merging` field in `.orchestrate/state.json` is null and the index has no staged milestone. Keep parallel work in the assigned worktrees. While Orchestra is testing a staged merge, do not edit, stage or commit in the primary checkout. The installed runtime can roll back its staged changes on failure. A second writer in that interval risks losing work or including unverified files. Use explicit paths for operator commits. Wait for a clean checkout between integrations.
+
 ```powershell
 pwsh -NoProfile -File D:\VideoEditor\scripts\Stop-VideoEditorTeam.ps1
 ```

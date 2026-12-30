@@ -109,6 +109,23 @@ function Assert-StudioIdentity([object]$Evidence, [object[]]$Saved) {
     }
 }
 
+function Assert-StudioAssignments([object[]]$Agents, [object[]]$Saved) {
+    foreach ($record in $Saved) {
+        $active = @($Agents | Where-Object {
+            $null -ne $_.agent_session -and $_.agent_session.value -eq $record.Conversation
+        })
+        if ($active.Count -gt 1) { throw "Multiple clients are using the saved $($record.Name) conversation." }
+        if ($active.Count -eq 1) {
+            $owner = $active[0]
+            $unnamed = !$owner.name -or ($record.Name -eq 've-lead' -and $owner.name -eq 'lead')
+            if ((-not $unnamed -and $owner.name -ne $record.Name) -or
+                $owner.cwd -ne (Get-StudioDirectory $record.Name) -or $owner.agent -ne (Get-StudioKind $record.Name)) {
+                throw "The saved $($record.Name) conversation is active under another role or directory. No replacement started."
+            }
+        }
+    }
+}
+
 function Assert-StudioShell([string]$Pane) {
     $info = (Read-StudioHerdr @('pane','process-info','--pane',$Pane)).process_info
     $foreground = @($info.foreground_processes)
@@ -152,6 +169,7 @@ function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
 function Get-StudioTeam {
     $agents = @((Read-StudioHerdr @('agent','list')).agents)
     $saved = @(Get-StudioConversations)
+    Assert-StudioAssignments $agents $saved
     $team = @(foreach ($role in $roles) {
         $match = @($agents | Where-Object name -eq $role)
         if ($match.Count -ne 1) { throw "Expected one $role in VideoEditor. Found $($match.Count)." }
@@ -231,6 +249,7 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
     $dir = Get-StudioDirectory $Role
     $kind = Get-StudioKind $Role
     $agents = @((Read-StudioHerdr @('agent','list')).agents)
+    Assert-StudioAssignments $agents $Saved
     $present = @($agents | Where-Object name -eq $Role)
     if ($present.Count -gt 1) { throw "Duplicate name $Role. No replacement started." }
     if ($present.Count -eq 1) {
@@ -284,6 +303,12 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
         $tab = Read-StudioHerdr @('tab','create','--workspace',$Workspace,'--cwd',$dir,'--label',$Role,'--no-focus')
         $pane = $tab.root_pane.pane_id
     }
+    $latest = @((Read-StudioHerdr @('agent','list')).agents)
+    Assert-StudioAssignments $latest $Saved
+    if (@($latest | Where-Object {
+        $_.name -eq $Role -or $_.pane_id -eq $pane -or
+        ($conversation -and $null -ne $_.agent_session -and $_.agent_session.value -eq $conversation)
+    }).Count) { throw "$Role or its saved conversation is already active. No duplicate was started." }
     Assert-StudioShell $pane
     Start-StudioClient $Role $pane $conversation
 }
@@ -354,7 +379,9 @@ function Start-StudioRun {
         $present = @()
         if (Test-StudioSession) {
             Assert-StudioRouting
-            $present = @((Read-StudioHerdr @('agent','list')).agents | Where-Object name -in $roles)
+            $live = @((Read-StudioHerdr @('agent','list')).agents)
+            Assert-StudioAssignments $live $saved
+            $present = @($live | Where-Object name -in $roles)
             foreach ($active in $present) {
                 Assert-StudioIdentity (Get-StudioAgentEvidence $active $active.name) $saved
             }
