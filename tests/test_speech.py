@@ -3,13 +3,16 @@
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from videoeditor import jobs, storage
 from videoeditor.media import FFMPEG, LOCAL, RATE, decode_audio, run
 from videoeditor.models import PublicProblem
+from videoeditor.pose import Progress
 from videoeditor.speech import installed, model_files, transcribe
 
 
@@ -41,7 +44,7 @@ def audible_bounds(wave: Path) -> tuple[float, float]:
     os.getenv("VIDEOEDITOR_TEST_SPEECH") != "1",
     reason="Opt-in installed local model and Windows English and Chinese voices",
 )
-def test_windows_transcription(tmp_path: Path) -> None:
+def test_windows_transcription(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     project = Path(__file__).resolve().parents[1]
     assets = project / "data/models/faster-whisper-small"
     assert installed(project / "data")
@@ -68,6 +71,7 @@ def test_windows_transcription(tmp_path: Path) -> None:
         30,
     )
     assert transcribe(tmp_path, room, "auto").captions == ()
+    (room_cache,) = (tmp_path / "captions").glob("*.json")
     for code, language, phrase, check, last in (
         (
             "409",
@@ -131,3 +135,16 @@ def test_windows_transcription(tmp_path: Path) -> None:
         before = {p: p.stat().st_mtime_ns for p in files}
         assert transcribe(tmp_path, mixed, "auto") == first
         assert files and before == {p: p.stat().st_mtime_ns for p in files}
+
+    def read_cached_cues(progress: Progress) -> list[str]:
+        progress(0.1, "Reading caption timing")
+        return [cue.text for cue in transcribe(tmp_path, room, "auto").captions]
+
+    storage.prepare_storage(tmp_path)
+    room_cache.write_text("private-caption-fixture", encoding="utf-8")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        queued = jobs.enqueue(tmp_path, pool, read_cached_cues)
+    stopped = storage.get_job(tmp_path, queued.id)
+    assert stopped.status == "error" and "caption cache is damaged" in stopped.message
+    for private in ("private-caption-fixture", str(tmp_path), room_cache.name):
+        assert private not in stopped.model_dump_json() and private not in caplog.text
