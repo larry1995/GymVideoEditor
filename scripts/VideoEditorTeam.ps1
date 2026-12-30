@@ -478,6 +478,8 @@ function Invoke-VideoEditorTeam([ValidateSet('Start','Status','Stop')][string]$O
         ORCH_MODE='panes'; ORCH_SENTINEL_REPORTS='off'; ORCH_AUTO_UPDATE='off'
         # The local MSYS bridge rewrites the slash command as a Windows path.
         ORCH_NO_UPDATE_CHECK='1'; ORCH_LEAD_COMPACT='0'; ORCH_COMPACT='0'; GIT_TERMINAL_PROMPT='0'
+        # The largest planned task is 150 minutes, followed by real camera and browser checks.
+        ORCH_CODER_BUDGET_MIN='180'; ORCH_REVIEW_BUDGET_MIN='60'
     }
     $prior = @{}
     $lock = $null
