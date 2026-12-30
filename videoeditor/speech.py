@@ -12,7 +12,7 @@ from filelock import FileLock
 from pydantic import Field, ValidationError, model_validator
 
 from .media import RATE, Signal, audio_stream, decode_audio, probe, seconds
-from .models import Name, PublicProblem, Record, Seconds
+from .models import PublicProblem, Record, Seconds
 
 type Language = Literal["auto", "en", "zh"]
 type ModelFile = Literal["config.json", "tokenizer.json", "vocabulary.txt", "model.bin"]
@@ -22,7 +22,8 @@ type Checksum = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 class Caption(Record):
     start: Seconds
     end: Seconds
-    text: Name
+    # An unsegmented Whisper sentence can exceed a library item's display-name limit.
+    text: str = Field(min_length=1, max_length=4096)
 
     @model_validator(mode="after")
     def valid_interval(self) -> Self:
@@ -121,9 +122,14 @@ def load_recognizer(directory: Path, manifest: ModelFiles) -> Recognizer:
         raise PublicProblem(
             "Speech runtime unavailable. Restore the locked project dependencies."
         ) from exc
-    return package.WhisperModel(
-        str(directory), device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True
-    )
+    try:
+        return package.WhisperModel(
+            str(directory), device="cpu", compute_type="int8", cpu_threads=4, local_files_only=True
+        )
+    except ValueError as exc:
+        raise PublicProblem(
+            "Cannot load local speech recognition. Check CPU int8 support and the installed model."
+        ) from exc
 
 
 def segment_cues(segment: Segment, duration: float) -> tuple[Caption, ...]:
@@ -193,14 +199,25 @@ def transcribe_audio(root: Path, samples: Signal, language: Language) -> Transcr
                 condition_on_previous_text=False,
             )
             cues = tuple(c for s in segments for c in segment_cues(s, len(samples) / RATE))
+        except MemoryError as exc:
+            raise PublicProblem(
+                "Not enough memory for speech recognition. Close other programs and retry."
+            ) from exc
+        except ValidationError as exc:
+            raise PublicProblem(
+                "The speech model returned an invalid caption. Check the recording and language."
+            ) from exc
         except (OSError, RuntimeError) as exc:
             raise PublicProblem(
                 "Local speech inference failed. Check the model and available memory."
             ) from exc
+        message = "Review the timed transcript." if cues else "No speech detected."
+        if any(len(cue.text) > 62 for cue in cues):
+            message = "Review long captions and adjust their text or timing before export."
         result = Transcript(
             language=info.language if cues else None,
             captions=cues,
-            message="Review the timed transcript." if cues else "No speech detected.",
+            message=message,
         )
         temp = cache / f"{uuid4().hex}.tmp"
         with temp.open("xb") as output:
