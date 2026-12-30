@@ -60,4 +60,4 @@ Initial installation needs internet access for images, dependencies, and the has
 
 The separate Immich database settings live under `infrastructure/immich/studio/`. Keep its generated `.env` private and safe with your backups. Do not run the upstream Compose file by itself.
 
-[Architecture, recovery and tests](docs/architecture.md) · [Verification and remaining tasks](TASKS.md)
+[Architecture, recovery and tests](docs/ARCHITECTURE.md) · [Verification and remaining tasks](TASKS.md)

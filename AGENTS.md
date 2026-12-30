@@ -22,7 +22,7 @@
 - Use specific exceptions with actionable context. Retry transient service failures with structured warnings, then surface the last failure. Sanitize headers, tokens, request bodies and personal information. Never hide errors or add unrequested fallbacks.
 - Manage Python dependencies in `pyproject.toml` and `uv.lock`, web dependencies in `web/package.json` and its lockfile. Install only in project environments.
 - Use docstrings for code behavior. Keep operational guidance in the linked project documents. Describe current behavior without duplicating instructions.
-- Prefer real integration and browser checks to additional unit tests or mocks. Run the applicable checks in [the validation guide](docs/architecture.md#validation). Use a dedicated disposable fixture for the opt-in live test. It writes an edit to Immich.
+- Prefer real integration and browser checks to additional unit tests or mocks. Run the applicable checks in [the validation guide](docs/ARCHITECTURE.md#validation). Use a dedicated disposable fixture for the opt-in live test. It writes an edit to Immich.
 - Use non-interactive commands and `git --no-pager diff` when Git is available. Leave changes uncommitted.
 
 ## Project coding skills

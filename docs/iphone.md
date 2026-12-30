@@ -45,7 +45,7 @@ The output album lives on the server. To put an edited video in Apple Photos, do
 - **Local ping works, phone fails** — check that both devices use the same trusted Wi-Fi, the phone has Local Network permission and the access point allows device communication. Wi-Fi isolation and managed VPN policies can prevent direct connections. Use a network approved for LAN access. Leave corporate routing and firewall policy intact.
 - **PC changed networks** — rerun the launcher. Studio uses loopback only when the [approved Wi-Fi settings](../README.md#iphone-on-the-trusted-home-wi-fi) do not match. Return to that network and rerun the launcher before testing the QR code.
 - **Upload complete, album empty** — check the account, spelling, privacy and Album Sync. Use the backfill option above. Do not create extra server albums with the same name.
-- **Editor transfer error** — check available space and Immich connectivity, then click **Retry** on that entry. Leave partial files in place. If an album was replaced, restore the intended private albums and reconnect using the [account recovery steps](architecture.md#account-recovery).
+- **Editor transfer error** — check available space and Immich connectivity, then click **Retry** on that entry. Leave partial files in place. If an album was replaced, restore the intended private albums and reconnect using the [account recovery steps](ARCHITECTURE.md#account-recovery).
 - **No exposure to the public internet** — do not configure port forwarding, public tunnels, Tailscale Funnel, or a public dashboard to solve a failed ping.
 
 ## Optional private HTTPS through Tailscale
