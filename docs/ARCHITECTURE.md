@@ -21,6 +21,14 @@ VideoEditor · 127.0.0.1:8731
 
 The iPhone handles camera access and upload scheduling. VideoEditor calls the [Immich API](https://api.immich.app/) over loopback on this deployment. The React dashboard talks only to the editor's local FastAPI service. The phone uses Immich directly. The editor does not expose a LAN control interface. It restricts allowed hostnames and checks browser origins on writes. No social publishing credentials or posting actions are involved.
 
+### Browser playback
+
+The Windows launcher creates a one-use login for the loopback origin. Its fragment is exchanged in the browser and removed from the address. The editor checks session and origin before exposing the library, originals or controls. An open player can obtain a short-lived, read-only grant for one verified recording. A different origin or a request for a different recording must authenticate independently. The main session stays in the signed-in tab. Closing a player releases its view.
+
+### Camera timeline
+
+The camera clock starts at the first displayed frame. `media.camera_input` translates it to the container’s seek origin. `room_filter` accounts for late audio with leading silence. A tail probe for reordered variable-rate streams checks the last display timestamp against duration metadata. Music cues retain their own track-relative clock. `color.video_filter` converts HDR once for display. The video cache version separates older results. A new soundtrack copies the cut picture without trimming it again.
+
 ## Deployment
 
 The [official Docker Compose procedure](https://docs.immich.app/install/docker-compose/) is implemented under `infrastructure/immich/`. The upstream [v3.4.2 release](https://github.com/immich-app/immich/releases/tag/v3.4.2) is stored as `immich.release.yml`. The initializer checks the upstream SHA-256, creates a random database password once and refuses to regenerate a missing environment file for an existing database volume.
@@ -92,20 +100,7 @@ The default data directory uses the project-level `Music` tree. Other data direc
 
 ## Validation
 
-Run from the project root. The Python suite uses actual media and FFmpeg. The browser test requires Chrome. Each run starts an isolated editor on an available loopback port and uses a temporary catalog and media folder. Network catalog refresh and personal Immich connections are disabled in that test server.
-
-```powershell
-uv run --frozen ruff format --check videoeditor tests
-uv run --frozen ruff check videoeditor tests
-uv run --frozen mypy
-uv run --frozen pytest -q
-npm test --prefix web
-Invoke-RestMethod 'http://127.0.0.1:2284/api/server/ping'
-Invoke-RestMethod 'http://127.0.0.1:8731/api/health'
-docker --context desktop-linux ps --filter label=com.docker.compose.project=videoeditor-immich-studio
-```
-
-Set `VIDEOEDITOR_TEST_DOWNLOADS=1` for the live music test. It checks the reviewed catalog against the publishers, downloads one MP3 per source, upgrades one to WAV and downloads a separate FLAC into a temporary library. It repeats requests and verifies the original bytes, analysis, selected format and credits.
+Run the [isolated checks](INSTALLATION.md#validation-tools) from the project root. Python exercises actual media and FFmpeg. The browser suite starts a temporary studio on a random loopback port with private Immich connections and network discovery disabled. [Additional validation](VALIDATION_REPORT.md#reproduce-the-additional-local-checks) covers the optional local speech, camera, GPU and service restart cases.
 
 The live Immich test is opt-in. Use a disposable 0.5–30 second video already in `Gym_Raw` on the managed local server and its UUID from Immich. This test reads a real source and creates an original-sound MP4 in `Gym_Edited`. It uses a temporary editor database, exercises a genuine interrupted download, reopens the application after upload acceptance, and checks deduplication, metadata and output. Review any disposable fixtures in Immich afterwards. Never use personal footage for an unattended test.
 

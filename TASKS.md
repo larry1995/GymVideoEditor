@@ -1,30 +1,22 @@
-# VideoEditor status
+# VideoEditor acceptance
 
-## Phase 1 · Immich and phone ingestion
+[Milestone status and assignment](docs/IMPLEMENTATION_STATUS.md) · [Reproducible checks and results](docs/VALIDATION_REPORT.md) · [Reviewed implementation plan](scripts/VideoEditorPlan.md)
 
-The source tree includes the private-album connector, persistent SQLite transfers, local audio indexing, motion analysis, FFmpeg and the web editor. Verify actual machine state using the project health check. Never infer device acceptance from a successful API call.
+## Phone and live delivery
 
-### Manual acceptance
+- [x] The owner signed into Immich on iPhone and confirmed viewing, playback, scrubbing and download of three returned previews.
+- [x] The editor discovered eight eligible training videos, verified the bytes, created decodable previews and retained the same job identities after a second scan.
+- [x] Verify the three approved replacement videos and both image sizes using the [delivery check](docs/IMMICH_INTEGRATION.md#diagnose-an-incomplete-phone-preview).
+- [ ] For a new capture, record a recognizable short video on the phone and add it to the selected `Gym_Raw` backup album. Confirm arrival, capture time, duration and **Verify original** in VideoEditor. The camera metadata on the existing files cannot prove that path.
+- [ ] Check a new multi-clip final after preview selection, approval and explicit return. Verify all attempts, gym sound, display geometry, complete playback, seeking and download on the iPhone.
 
-- [ ] Confirm the iPhone sees `pong` on the approved network or an authorized private Tailscale connection.
-- [ ] Sign in, select only the personal `Gym_Raw` album for backup, enable Album Sync and upload one recognizable original.
-- [ ] Compare filename, time and duration on the phone and server. In VideoEditor, run **Verify original** and verify a repeat scan keeps one copy.
-- [ ] Send an original-sound test edit to `Gym_Edited` and play it in Immich on the iPhone.
-- [ ] If remote access is needed, authorize the optional private node and check from the phone away from Wi-Fi.
+## Optional shared music checks
 
-## Later phases
-
-Retain existing functionality and develop with isolated fixtures while device acceptance remains open.
-
-### Shared music acceptance
+These checks apply to the separate Navidrome setup. They do not change access to the editor.
 
 - [ ] Verify inbox ingestion, restart recovery, Chromaprint deduplication, preservation of originals, lossless upgrades, Beets tags and local editing from the organized library.
 - [ ] Verify authenticated Navidrome playback from the PC and compare stream checksums with the published files.
 - [ ] Verify MP3, WAV and FLAC downloads, separate original-file access and a one-entry lossless upgrade in a temporary library.
 - [ ] Confirm Safari can reach the private Navidrome address from the iPhone. Play a track as the listener and verify an offline download in Amperfy. See [iPhone music access](docs/navidrome.md).
 
-| Phase | Already available | Remaining or conditional |
-| --- | --- | --- |
-| 2 · Music | Chart discovery, CSV import, local and downloadable suggestions, integrity checks and rhythm analysis. Live downloads verified on TheFatRat, Elektronomia, GMXMusic, Internet Archive and Creative Commons. | Full downloads cover a reviewed selection. Instagram Reels and Spotify Charts use manual input. TikTok CML, YouTube music videos, Apple playlists and licensed Billboard data require provider access. Verify each with an authorized account before treating it as live. |
-| 3 · Editing | Local pose and motion estimates, protected sets, beat alignment, ducking, source-aspect and portrait FFmpeg exports. | Validate on representative iPhone lifts, review open-source alternatives, evaluate multi-angle accuracy, subtitles, training overlays, four style presets and explicit landscape reframing. |
-| 4 · Dashboard | Responsive local browsing, session date filtering, previews, version selection, downloads and explicit Immich return. | The editor is loopback-only. Authenticate any future remote editor interface before exposing it to trusted mobile devices. Verify the final workflow on physical iOS hardware. |
+For local editing, use an authorized recording. For metadata-only selections use the separate platform suggestion. See [the source assessment](docs/PROJECT_AUDIT.md#component-selection-and-access) before enabling optional chart sources.
