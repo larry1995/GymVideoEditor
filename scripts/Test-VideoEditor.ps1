@@ -28,7 +28,7 @@ try {
     }
     foreach ($key in $testEnvironment.Keys) {
         $previous[$key] = [Environment]::GetEnvironmentVariable($key)
-        [Environment]::SetEnvironmentVariable($key, $testEnvironment[$key])
+        Set-Item -LiteralPath "Env:$key" -Value $testEnvironment[$key]
     }
     & uv run --frozen ruff format --check videoeditor tests
     if ($LASTEXITCODE) { throw 'Python format check failed.' }
@@ -46,7 +46,7 @@ try {
     }
 } finally {
     foreach ($key in $previous.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $previous[$key])
+        Set-Item -LiteralPath "Env:$key" -Value $previous[$key]
     }
     Pop-Location
 }
