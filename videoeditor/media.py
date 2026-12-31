@@ -34,6 +34,17 @@ type Curve = npt.NDArray[np.float64]
 FFMPEG = ("ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-xerror")
 LOCAL = ("-protocol_whitelist", "file,pipe")
 RATE = 16000
+# Keep the advertised MP4 duration aligned with the last frame even after a long VFR hold.
+CAMERA_AVC = (
+    "-fps_mode:v",
+    "passthrough",
+    "-enc_time_base:v",
+    "filter",
+    "-c:v",
+    "libx264",
+    "-bf:v",
+    "0",
+)
 
 
 class Stream(BaseModel):

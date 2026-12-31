@@ -119,10 +119,7 @@ def test_camera_clocks(tmp_path: Path, video_delay: float, audio_delay: float, t
     assert level(decode_audio(mixed, cut.duration), 0.1, 0.2, 440) > 0.004
 
 
-def test_missing_packets_cannot_shorten_a_reordered_camera(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A stale stream selection is an actual ffprobe success with zero packets."""
+def reordered_camera(tmp_path: Path) -> Path:
     path = tmp_path / "camera.mov"
     run(
         [
@@ -132,7 +129,7 @@ def test_missing_packets_cannot_shorten_a_reordered_camera(
             "-i",
             "testsrc2=s=192x108:r=60:d=6",
             "-vf",
-            "select='lt(t,5)+eq(n,359)'",
+            "drawbox=color=red:t=fill:enable='eq(n,359)',select='lt(t,5)+eq(n,359)'",
             "-fps_mode",
             "vfr",
             "-c:v",
@@ -147,6 +144,14 @@ def test_missing_packets_cannot_shorten_a_reordered_camera(
         ],
         30,
     )
+    return path
+
+
+def test_missing_packets_cannot_shorten_a_reordered_camera(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale stream selection is an actual ffprobe success with zero packets."""
+    path = reordered_camera(tmp_path)
     info = media.probe(path)
     video = media.video_stream(info)
     assert video and video.has_b_frames and media.seconds(info, video) < 5.1
@@ -164,3 +169,48 @@ def test_missing_packets_cannot_shorten_a_reordered_camera(
     monkeypatch.setattr(media, "packet_end", empty_seek)
     assert media.camera_seconds(path, info, video) == pytest.approx(6.0, abs=0.001)
     assert [event.message for event in caplog.records].count("camera_tail_retry") == 1
+
+
+@pytest.mark.skipif(
+    os.getenv("VIDEOEDITOR_TEST_FORMATS") != "1", reason="Opt-in camera proxy and export"
+)
+def test_last_vfr_frame_is_inside_the_browser_seek_range(tmp_path: Path) -> None:
+    """Players rely on the advertised track duration before they have seen the final packet."""
+    storage.prepare_storage(tmp_path)
+    pose = Path("data/models/pose_landmarker_lite.task")
+    shutil.copyfile(pose, tmp_path / "models" / pose.name)
+    source = reordered_camera(tmp_path)
+    clip = footage.analyze_clip(tmp_path, source, uuid4().hex, source.name, lambda _p, _m: None)
+    previous = clip.analysis.model_copy(update={"analysis_version": 3})
+    assert not footage.current_analysis(clip.model_copy(update={"analysis": previous}))
+    assert footage.current_analysis(clip)
+    (proxy,) = (tmp_path / "previews").glob("*.mp4")
+    cut = footage.plan_cut(clip.analysis, CutSettings())
+    exported = editing.picture(tmp_path, source, clip, cut, "source")
+    for output in (proxy, exported):
+        info = media.probe(output)
+        video = media.video_stream(info)
+        assert video and video.nb_frames == 301
+        assert media.seconds(info, video) == pytest.approx(6.0, abs=0.001)
+        assert info.format.duration == pytest.approx(6.0, abs=0.001)
+        assert len(frame_hashes(output)) == 301
+        assert media.packet_end(output, video.index, 0.0) == pytest.approx(6.0, abs=0.00001)
+        marker = run(
+            [
+                *FFMPEG,
+                *LOCAL,
+                "-ss",
+                "5.98330",
+                "-i",
+                str(output),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1:1:flags=area,format=rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ],
+            30,
+        )
+        assert len(marker) == 3 and marker[0] > 180 and max(marker[1:]) < 65

@@ -9,6 +9,7 @@ from scipy.ndimage import gaussian_filter1d, median_filter
 from . import color
 from .library import gym_impacts
 from .media import (
+    CAMERA_AVC,
     Curve,
     audio_stream,
     camera_input,
@@ -25,7 +26,7 @@ from .storage import now
 
 MIN_CYCLE_SAMPLES = 4
 MOTION_FLOOR = 0.004
-ANALYSIS_VERSION = 3
+ANALYSIS_VERSION = 4
 
 
 def current_analysis(clip: Clip) -> bool:
@@ -286,12 +287,7 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
             "scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,"
             "setsar=1," + color.camera_filter(video, "cpu"),
             *(["-af", room_filter(duration, 48000)] if has_audio else []),
-            "-fps_mode:v",
-            "passthrough",
-            "-enc_time_base:v",
-            "filter",
-            "-c:v",
-            "libx264",
+            *CAMERA_AVC,
             "-preset",
             "veryfast",
             "-crf",
@@ -356,5 +352,5 @@ def plan_cut(video: Footage, settings: CutSettings) -> Cut:
         accents=tuple(round(t - start, 3) for t in accents if start <= t <= start + length),
         note=note,
         # Keep unverifiable legacy pictures intact when a user renders the same cut again.
-        picture_version=5,
+        picture_version=6,
     )

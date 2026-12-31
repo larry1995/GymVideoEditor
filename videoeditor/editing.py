@@ -18,6 +18,7 @@ from . import color
 from .catalog import catalog, track_by_id
 from .footage import analyze_clip, current_analysis, plan_cut
 from .media import (
+    CAMERA_AVC,
     FFMPEG,
     LOCAL,
     audio_stream,
@@ -413,12 +414,7 @@ def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect)
                 grade + "," + video_filter(aspect),
                 *(["-af", room_filter(cut.duration, 48000)] if clip.analysis.has_audio else []),
                 # A cut can start between frames. Rounding its timestamps to 1/fps loses frames.
-                "-fps_mode:v",
-                "passthrough",
-                "-enc_time_base:v",
-                "filter",
-                "-c:v",
-                "libx264",
+                *CAMERA_AVC,
                 "-crf",
                 "18",
                 "-preset",

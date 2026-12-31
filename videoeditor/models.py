@@ -209,7 +209,7 @@ class Cut(Record):
     accents: tuple[float, ...]
     note: str
     # Existing edits must still resolve their original-sound picture after renderer changes.
-    picture_version: Literal[1, 2, 3, 4, 5] = 1
+    picture_version: Literal[1, 2, 3, 4, 5, 6] = 1
 
 
 class Factor(Record):
