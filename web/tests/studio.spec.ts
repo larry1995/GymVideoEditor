@@ -407,3 +407,81 @@ test("audition music, compare gym sound, save audio and mix, then link a chart s
   }
   expect(errors).toEqual([]);
 });
+
+test("show the last camera frame after resuming inside a long VFR hold", async ({ page, studio }) => {
+  const clip = resolve(studio.folder, "reordered.mov");
+  execFileSync(
+    "ffmpeg",
+    [
+      "-nostdin",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=blue:s=192x108:r=60:d=6",
+      "-vf",
+      "drawbox=color=red:t=fill:enable='eq(n,359)',select='lt(t,5)+eq(n,359)'",
+      "-fps_mode",
+      "vfr",
+      "-c:v",
+      "libx264",
+      "-bf",
+      "3",
+      "-g",
+      "20",
+      "-sc_threshold",
+      "0",
+      clip,
+    ],
+    { windowsHide: true },
+  );
+  await page.goto(studio.url + "/launch#" + studio.code + "/studio");
+  await page.waitForURL(studio.url + "/");
+  await page.getByLabel("Choose video file").setInputFiles(clip);
+  const video = page.locator(".preview video");
+  await expect(video).toBeVisible({ timeout: 90000 });
+  await video.evaluate((el: HTMLVideoElement) => {
+    el.muted = true;
+    el.load();
+  });
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.duration)).toBeCloseTo(6, 3);
+  const color = () =>
+    video.evaluate((el: HTMLVideoElement) => {
+      const canvas = document.createElement("canvas");
+      const draw = canvas.getContext("2d");
+      if (!draw) throw new Error("Cannot read the test frame.");
+      draw.drawImage(el, 0, 0, 4, 4);
+      const [red, , blue] = draw.getImageData(2, 2, 1, 1).data;
+      return red > 180 ? "red" : blue > 180 ? "blue" : "unpainted";
+    });
+  const seek = async (time: number) => {
+    await video.evaluate((el: HTMLVideoElement, target: number) => {
+      el.pause();
+      el.currentTime = target;
+    }, time);
+    await expect
+      .poll(() => video.evaluate((el: HTMLVideoElement) => (el.seeking ? -1 : el.currentTime)), {
+        timeout: 15000,
+      })
+      .toBeCloseTo(time, 1);
+  };
+  await expect.poll(color, { timeout: 15000 }).toBe("blue");
+  await seek(5.995);
+  await expect.poll(color).toBe("red");
+  await seek(5.1);
+  await expect.poll(color).toBe("blue");
+  await video.evaluate((el: HTMLVideoElement) => el.play());
+  await expect
+    .poll(
+      async () => {
+        const settled = await video.evaluate((el: HTMLVideoElement) => el.ended && !el.seeking);
+        return settled ? color() : "moving";
+      },
+      { timeout: 15000 },
+    )
+    .toBe("red");
+  await video.evaluate((el: HTMLVideoElement) => el.play());
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime)).toBeLessThan(3);
+  await expect.poll(color).toBe("blue");
+});
