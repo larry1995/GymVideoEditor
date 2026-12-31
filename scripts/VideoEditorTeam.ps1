@@ -7,7 +7,11 @@ $branch = 'feature/videoeditor-autoedit'
 $session = 'VideoEditor'
 $runDir = Join-Path $root '.orchestrate'
 $workerNames = 've-codex-backend','ve-codex-frontend','ve-claude-backend','ve-claude-frontend'
-$roles = @('ve-lead','ve-codex-reviewer','ve-claude-reviewer') + $workerNames
+$originalRoles = @('ve-lead','ve-codex-reviewer','ve-claude-reviewer') + $workerNames
+$roles = $originalRoles
+$secondReviewer = 've-codex-second-reviewer'
+$secondMap = Join-Path $runDir 'second-reviewer.local'
+if (Test-Path -LiteralPath $secondMap -PathType Leaf) { $roles += $secondReviewer }
 $orchHome = Join-Path $HOME '.local/share/herdr-orchestra'
 
 function Invoke-StudioProgram([string]$File, [string[]]$Arguments) {
@@ -94,11 +98,22 @@ function Get-StudioConversations {
     $savedPath = Join-Path $runDir 'team-sessions.local'
     if (Test-Path -LiteralPath $savedPath) {
         $saved = @(Get-Content -LiteralPath $savedPath -Raw | ConvertFrom-Json)
-        if ($saved.Count -ne $roles.Count -or (Compare-Object $roles $saved.Name) -or
-            @($saved.Conversation | Sort-Object -Unique).Count -ne $roles.Count) {
+        if ($saved.Count -ne $originalRoles.Count -or (Compare-Object $originalRoles $saved.Name) -or
+            @($saved.Conversation | Sort-Object -Unique).Count -ne $originalRoles.Count) {
             throw 'The local conversation map is incomplete. Recover it before taking over any existing pane.'
         }
+        if ($secondReviewer -in $roles) {
+            $extra = @(Get-Content -LiteralPath $secondMap -Raw | ConvertFrom-Json)
+            if ($extra.Count -ne 1 -or $extra[0].Name -cne $secondReviewer -or
+                $extra[0].Conversation -in $saved.Conversation -or
+                $extra[0].Conversation -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') {
+                throw 'Restore the independent second reviewer map. Its conversation must be unique.'
+            }
+            $saved += $extra
+        }
         return $saved
+    } elseif ($secondReviewer -in $roles) {
+        throw 'Restore the original seven conversation IDs before resuming independent review.'
     }
 }
 
@@ -112,7 +127,7 @@ function Assert-StudioIdentity([object]$Evidence, [object[]]$Saved) {
 function Assert-StudioAssignments([object[]]$Agents, [object[]]$Saved) {
     foreach ($record in $Saved) {
         $active = @($Agents | Where-Object {
-            $null -ne $_.agent_session -and $_.agent_session.value -eq $record.Conversation
+            $_.PSObject.Properties['agent_session'] -and $_.agent_session.value -eq $record.Conversation
         })
         if ($active.Count -gt 1) { throw "Multiple clients are using the saved $($record.Name) conversation." }
         if ($active.Count -eq 1) {
@@ -126,8 +141,18 @@ function Assert-StudioAssignments([object[]]$Agents, [object[]]$Saved) {
     }
 }
 
+function Wait-StudioForeground([string]$Pane) {
+    # Herdr omits the foreground process until the new shell has initialized.
+    for ($n=0; $n -lt 15; $n++) {
+        $info = (Read-StudioHerdr @('pane','process-info','--pane',$Pane)).process_info
+        if ($info.PSObject.Properties['foreground_processes'] -and $info.foreground_processes) { return $info }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "No foreground process detected in $Pane. No input sent."
+}
+
 function Assert-StudioShell([string]$Pane) {
-    $info = (Read-StudioHerdr @('pane','process-info','--pane',$Pane)).process_info
+    $info = Wait-StudioForeground $Pane
     $foreground = @($info.foreground_processes)
     if ($foreground.Count -ne 1 -or $foreground[0].pid -ne $info.shell_pid -or
         $foreground[0].name -notin 'pwsh.exe','powershell.exe','cmd.exe') {
@@ -141,7 +166,7 @@ function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
     if ($Agent.agent -ne $kind -or $Agent.cwd -ne $dir) {
         throw "$Role has an unexpected client or directory. Inspect its terminal, no process was replaced."
     }
-    $proc = (Read-StudioHerdr @('pane','process-info','--pane',$Agent.pane_id)).process_info
+    $proc = Wait-StudioForeground $Agent.pane_id
     $cli = @($proc.foreground_processes | Where-Object { $_.name -in $kind,"$kind.exe" })
     if ($cli.Count -ne 1) { throw "Cannot identify one live $kind client in $Role." }
     $line = $cli[0].cmdline
@@ -155,7 +180,7 @@ function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
         }
     }
     if (-not $modelOK) { throw "Cannot verify $(Get-StudioModel $Role) at maximum effort in $Role. Check the client model selector." }
-    if ($null -eq $Agent.agent_session -or $Agent.agent_session.kind -ne 'id' -or
+    if (!$Agent.PSObject.Properties['agent_session'] -or $Agent.agent_session.kind -ne 'id' -or
         $Agent.agent_session.value -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') {
         throw "$Role has no verified conversation yet. Check the folder prompt or sign-in in its named tab."
     }
@@ -170,6 +195,7 @@ function Get-StudioTeam {
     $agents = @((Read-StudioHerdr @('agent','list')).agents)
     $saved = @(Get-StudioConversations)
     Assert-StudioAssignments $agents $saved
+    Get-StudioWorkspace $agents | Out-Null
     $team = @(foreach ($role in $roles) {
         $match = @($agents | Where-Object name -eq $role)
         if ($match.Count -ne 1) { throw "Expected one $role in VideoEditor. Found $($match.Count)." }
@@ -179,7 +205,7 @@ function Get-StudioTeam {
     })
     foreach ($field in 'Pane','Tab','Conversation','Process') {
         if (@($team | Select-Object -ExpandProperty $field -Unique).Count -ne $roles.Count) {
-            throw "The seven roles do not have distinct $field values."
+            throw "The VideoEditor roles do not have distinct $field values."
         }
     }
     return $team
@@ -187,15 +213,14 @@ function Get-StudioTeam {
 
 function Save-StudioConversations([object[]]$Team) {
     $path = Join-Path $runDir 'team-sessions.local'
-    $snapshot = @($Team | Select-Object Name,Conversation) | ConvertTo-Json
+    $snapshot = @($Team | Where-Object Name -in $originalRoles | Select-Object Name,Conversation) | ConvertTo-Json
     if ((Test-Path -LiteralPath $path) -and (Get-Content -LiteralPath $path -Raw).Trim() -eq $snapshot) { return }
     Set-Content -LiteralPath "$path.tmp" -Value $snapshot -Encoding utf8NoBOM
     [IO.File]::Move("$path.tmp",$path,$true)
 }
 
-function Get-StudioWorkspace {
-    $agents = @((Read-StudioHerdr @('agent','list')).agents)
-    $owned = @($agents | Where-Object { $_.name -in $roles } | Select-Object -ExpandProperty workspace_id -Unique)
+function Get-StudioWorkspace([object[]]$Agents) {
+    $owned = @($Agents | Where-Object name -in $roles | Select-Object -ExpandProperty workspace_id -Unique)
     if ($owned.Count -gt 1) { throw 'The VideoEditor roles are split across workspaces. Check for duplicate clients.' }
     if ($owned.Count -eq 1) { return $owned[0] }
     $panes = @((Read-StudioHerdr @('pane','list')).panes | Where-Object { $_.pane_id -eq 'w1:p1' -and $_.cwd -eq $root })
@@ -239,7 +264,7 @@ function Start-StudioClient([string]$Role, [string]$Pane, [string]$Conversation)
     Read-StudioHerdr $command | Out-Null
     for ($tryNumber=1; $tryNumber -le 30; $tryNumber++) {
         $live = @((Read-StudioHerdr @('agent','list')).agents | Where-Object pane_id -eq $Pane)
-        if ($live.Count -eq 1 -and $live[0].name -eq $Role -and $null -ne $live[0].agent_session) { return }
+        if ($live.Count -eq 1 -and $live[0].name -eq $Role -and $live[0].PSObject.Properties['agent_session']) { return }
         Start-Sleep -Seconds 1
     }
     throw "$Role started without a conversation. Inspect the client prompt in $Pane before resuming."
@@ -270,7 +295,7 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
         (!$_.name -or ($Role -eq 've-lead' -and $_.name -eq 'lead')) -and
         ($Role -in $workerNames -or ($tabs.Count -eq 1 -and $_.tab_id -eq $tabs[0].tab_id) -or
          ($Role -eq 've-lead' -and $_.pane_id -eq 'w1:p1') -or
-         ($conversation -and $null -ne $_.agent_session -and $_.agent_session.value -eq $conversation))
+         ($conversation -and $_.PSObject.Properties['agent_session'] -and $_.agent_session.value -eq $conversation))
     })
     if ($candidates.Count -gt 1) { throw "Multiple detected clients could belong to $Role. No rename attempted." }
     if ($candidates.Count -eq 1) {
@@ -284,32 +309,32 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
         $_.cwd -eq $dir -and $_.agent -eq $kind -and $_.name -notin $roles
     })
     if ($unassigned.Count) { throw "An unclaimed $kind client exists in the directory for $Role. Check its identity first." }
-    foreach ($unknown in @($panes | Where-Object { $_.cwd -eq $dir -and -not $_.agent })) {
-        $foreground = (Read-StudioHerdr @('pane','process-info','--pane',$unknown.pane_id)).process_info.foreground_processes
-        if (@($foreground | Where-Object name -in $kind,"$kind.exe").Count) {
+    foreach ($unknown in @($panes | Where-Object { $_.cwd -eq $dir -and -not $_.PSObject.Properties['agent'] })) {
+        $info = Wait-StudioForeground $unknown.pane_id
+        if (@($info.foreground_processes | Where-Object name -in $kind,"$kind.exe").Count) {
             throw "A $kind process is awaiting Herdr detection. Inspect $($unknown.pane_id) before resuming."
         }
     }
     if ($tabs.Count -eq 1) {
         $shell = @($panes | Where-Object tab_id -eq $tabs[0].tab_id)
-        if ($shell.Count -ne 1 -or $shell[0].cwd -ne $dir -or $shell[0].agent) {
+        if ($shell.Count -ne 1 -or $shell[0].cwd -ne $dir -or $shell[0].PSObject.Properties['agent']) {
             throw "The existing $Role tab is occupied or has changed directory. No input sent."
         }
         $pane = $shell[0].pane_id
-    } elseif ($Role -eq 've-lead' -and $panes.Count -eq 1 -and $panes[0].cwd -eq $dir -and -not $panes[0].agent) {
+    } elseif ($Role -eq 've-lead' -and $panes.Count -eq 1 -and $panes[0].cwd -eq $dir -and -not $panes[0].PSObject.Properties['agent']) {
         $pane = $panes[0].pane_id
         Read-StudioHerdr @('tab','rename',$panes[0].tab_id,$Role) | Out-Null
     } else {
         $tab = Read-StudioHerdr @('tab','create','--workspace',$Workspace,'--cwd',$dir,'--label',$Role,'--no-focus')
         $pane = $tab.root_pane.pane_id
     }
+    Assert-StudioShell $pane
     $latest = @((Read-StudioHerdr @('agent','list')).agents)
     Assert-StudioAssignments $latest $Saved
     if (@($latest | Where-Object {
         $_.name -eq $Role -or $_.pane_id -eq $pane -or
-        ($conversation -and $null -ne $_.agent_session -and $_.agent_session.value -eq $conversation)
+        ($conversation -and $_.PSObject.Properties['agent_session'] -and $_.agent_session.value -eq $conversation)
     }).Count) { throw "$Role or its saved conversation is already active. No duplicate was started." }
-    Assert-StudioShell $pane
     Start-StudioClient $Role $pane $conversation
 }
 
@@ -332,17 +357,31 @@ function Test-StudioPlanNotes([string]$Plan, [string]$Reference) {
     return $position -eq $lines.Count
 }
 
+function Get-StudioReassignedPlan([string]$Reference) {
+    # The owner kept all three Claude conversations and authorized an independent Codex reviewer.
+    $plan = $Reference.Replace('The independent second reviewer ve-claude-reviewer',
+        'Keep all Claude panes untouched during the weekly limit. The independent second reviewer ve-codex-second-reviewer')
+    $plan = $plan.Replace("Prefer: ve-claude-backend`nModel: claude-opus-5-6","Prefer: ve-codex-backend`nModel: gpt-6.3-astra@max")
+    $plan = $plan.Replace("Prefer: ve-claude-frontend`nModel: claude-opus-5-6","Prefer: ve-codex-frontend`nModel: gpt-6.3-astra@max")
+    return $plan.Replace("Plain: Music analysis, local availability and recommendations`nPrefer: ve-codex-frontend",
+        "Plain: Music analysis, local availability and recommendations`nPrefer: ve-codex-backend")
+}
+
 function Assert-StudioPlan {
     $file = Join-Path $runDir 'plan.md'
     $template = Join-Path $PSScriptRoot 'VideoEditorPlan.md'
     $statePath = Join-Path $runDir 'state.json'
     if (-not (Test-Path -LiteralPath $file)) {
-        if (Test-Path -LiteralPath $statePath) { throw 'Restore the missing plan.md from backup before resuming saved state.' }
+        if ((Test-Path -LiteralPath $statePath) -or $secondReviewer -in $roles) { throw 'Restore the missing plan.md from backup before resuming saved state.' }
         Copy-Item -LiteralPath $template -Destination $file
     }
     $plan = (Get-Content -LiteralPath $file -Raw).Replace("`r`n","`n")
     $reference = (Get-Content -LiteralPath $template -Raw).Replace("`r`n","`n")
     $saved = Test-Path -LiteralPath $statePath -PathType Leaf
+    if ($secondReviewer -in $roles) {
+        if (!$saved) { throw 'Restore the original Orchestra state before resuming the temporary assignments.' }
+        $reference = Get-StudioReassignedPlan $reference
+    }
     if ($plan.Trim() -cne $reference.Trim() -and (-not $saved -or -not (Test-StudioPlanNotes $plan $reference))) {
         throw 'The live plan differs outside the saved milestone notes. Preserve both plans and reconcile them before starting.'
     }
@@ -373,6 +412,12 @@ function Assert-StudioPlan {
     }
     foreach ($role in $workerNames) {
         $worker = $state.workers.$role
+        if ($secondReviewer -in $roles) {
+            $benched = $worker.PSObject.Properties['off'] -and $worker.off
+            if ($benched -ne ($role -like 've-claude-*') -or ($benched -and $worker.task)) {
+                throw "Duty mismatch for $role. Check the approved assignments before resuming."
+            }
+        }
         if ($worker.kind -ne (Get-StudioKind $role) -or $worker.model -ne (Get-StudioModel $role)) {
             throw "Invalid worker setting for $role. No model was substituted."
         }
@@ -396,6 +441,7 @@ function Show-StudioStatus {
     } else { Write-Host 'The VideoEditor session is offline.' }
     if (Test-Path -LiteralPath (Join-Path $runDir 'state.json')) {
         $report = Read-StudioOrchestra
+        if ($secondReviewer -in $roles) { Write-Host "Temporary assignments: Codex engineers, independent reviewer $secondReviewer. Claude panes retained." }
         if ($report.manager.running) { Assert-StudioManager }
         Write-Host "Autopilot running = $($report.manager.running)   $($report.branch)   Open lead events = $($report.lead.open)"
         $report.milestones | Format-Table id,status,worker,attempt,review_round,title -AutoSize | Out-Host
@@ -434,7 +480,7 @@ function Start-StudioRun {
     Assert-StudioRouting
     $current = Read-StudioOrchestra
     if (-not $current.manager.running) {
-        $workspace = Get-StudioWorkspace
+        $workspace = Get-StudioWorkspace @((Read-StudioHerdr @('agent','list')).agents)
         foreach ($role in $roles) {
             if ($role -in $workerNames) { Initialize-StudioCheckout $role }
             Connect-StudioRole $role $workspace $saved
@@ -442,7 +488,8 @@ function Start-StudioRun {
     }
     $team = @(Get-StudioTeam)
     Save-StudioConversations $team
-    if (@($team | Where-Object State -in 'blocked','unknown').Count) {
+    $onDuty = @($team | Where-Object { $secondReviewer -notin $roles -or $_.Client -ne 'claude' })
+    if (@($onDuty | Where-Object State -in 'blocked','unknown').Count) {
         Write-Warning 'One or more clients need attention. Inspect the named tab. The manager can still supervise other roles.'
     }
     if (-not $current.manager.running -and -not $current.all_done) {
