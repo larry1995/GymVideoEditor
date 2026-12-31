@@ -33,6 +33,14 @@ function Read-StudioHerdr([string[]]$Command) {
     return ($result | ConvertFrom-Json -Depth 64).result
 }
 
+function Get-StudioAgents {
+    foreach ($agent in (Read-StudioHerdr @('agent','list')).agents) {
+        # A detected client can lose its optional label while the conversation is still live.
+        if ($agent.PSObject.Properties['name']) { $agent }
+        else { $agent | Select-Object *, @{Name='name'; Expression={''}} }
+    }
+}
+
 function Read-StudioOrchestra {
     return (Invoke-StudioProgram 'orch.cmd' @('status','--json') | ConvertFrom-Json -Depth 64)
 }
@@ -160,6 +168,17 @@ function Assert-StudioShell([string]$Pane) {
     }
 }
 
+function Assert-StudioResume([string]$Command, [string]$Conversation, [string]$Role) {
+    # A quoted startup prompt may contain the word "resume".
+    $tokens = @([regex]::Matches($Command, '(?:[^\s"]+|"(?:\\"|[^"])*")+') | ForEach-Object { $_.Value.Trim('"') })
+    if (-not ($tokens -match '^(?:resume|--resume|--session-id)(?:=|$)')) { return }
+    $ids = @($tokens | ForEach-Object { ($_ -replace '^--(?:resume|session-id)=','').Trim('"') } |
+        Where-Object { $_ -match '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$' })
+    if ($ids.Count -ne 1 -or $ids[0] -ne $Conversation) {
+        throw "The resume command for $Role does not confirm its Herdr conversation. Inspect the client before resuming."
+    }
+}
+
 function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
     $kind = Get-StudioKind $Role
     $dir = Get-StudioDirectory $Role
@@ -184,6 +203,7 @@ function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
         $Agent.agent_session.value -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') {
         throw "$Role has no verified conversation yet. Check the folder prompt or sign-in in its named tab."
     }
+    Assert-StudioResume $line $Agent.agent_session.value $Role
     [pscustomobject]@{
         Name=$Role; Pane=$Agent.pane_id; Tab=$Agent.tab_id; Client=$kind
         Model=((Get-StudioModel $Role) -split '@')[0]; Effort='max'; State=$Agent.agent_status
@@ -191,8 +211,49 @@ function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
     }
 }
 
+function Get-StudioNameRepairs([object[]]$Agents, [object[]]$Saved) {
+    Assert-StudioAssignments $Agents $Saved
+    $workspace = Get-StudioWorkspace $Agents
+    $named = @($Agents | Select-Object -ExpandProperty name)
+    $missing = @($roles | Where-Object { $_ -notin $named })
+    $occupied = @()
+    if ($missing.Count) {
+        $occupied = @((Read-StudioHerdr @('tab','list','--workspace',$workspace)).tabs |
+            Where-Object label -in $missing | Select-Object -ExpandProperty tab_id)
+    }
+    foreach ($client in $Agents) {
+        if ($client.workspace_id -ne $workspace) {
+            if ($Saved.Count -and $client.PSObject.Properties['agent_session'] -and
+                $client.agent_session.value -in $Saved.Conversation) {
+                throw 'A saved VideoEditor conversation is active in another workspace. Inspect its tab before resuming.'
+            }
+            continue
+        }
+        if ($client.name -notin $roles -and $client.tab_id -notin $occupied -and !@($missing | Where-Object {
+            $client.cwd -eq (Get-StudioDirectory $_) -and $client.agent -eq (Get-StudioKind $_)
+        }).Count) { continue }
+        if ($client.name -in $roles) {
+            if (@($Agents | Where-Object name -eq $client.name).Count -ne 1) {
+                throw "Duplicate VideoEditor client $($client.name). Inspect both tabs before resuming."
+            }
+            Assert-StudioIdentity (Get-StudioAgentEvidence $client $client.name) $Saved
+            continue
+        }
+        if ($client.name -and $client.name -ne 'lead') {
+            throw "Unexpected client label on $($client.pane_id). Check its identity before resuming."
+        }
+        $records = @($Saved | Where-Object {
+            $client.PSObject.Properties['agent_session'] -and $_.Conversation -ceq $client.agent_session.value
+        })
+        if ($records.Count -ne 1 -or $records[0].Name -in $Agents.name) {
+            throw "Cannot associate $($client.pane_id) with one saved VideoEditor role. Check docs/ORCHESTRA_RUNBOOK.md before resuming. No manager stopped."
+        }
+        Get-StudioAgentEvidence $client $records[0].Name
+    }
+}
+
 function Get-StudioTeam {
-    $agents = @((Read-StudioHerdr @('agent','list')).agents)
+    $agents = @(Get-StudioAgents)
     $saved = @(Get-StudioConversations)
     Assert-StudioAssignments $agents $saved
     Get-StudioWorkspace $agents | Out-Null
@@ -263,7 +324,7 @@ function Start-StudioClient([string]$Role, [string]$Pane, [string]$Conversation)
     $command = @('agent','start',$Role,'--kind',$kind,'--pane',$Pane,'--timeout','90000','--') + $argsForClient
     Read-StudioHerdr $command | Out-Null
     for ($tryNumber=1; $tryNumber -le 30; $tryNumber++) {
-        $live = @((Read-StudioHerdr @('agent','list')).agents | Where-Object pane_id -eq $Pane)
+        $live = @(Get-StudioAgents | Where-Object pane_id -eq $Pane)
         if ($live.Count -eq 1 -and $live[0].name -eq $Role -and $live[0].PSObject.Properties['agent_session']) { return }
         Start-Sleep -Seconds 1
     }
@@ -273,7 +334,7 @@ function Start-StudioClient([string]$Role, [string]$Pane, [string]$Conversation)
 function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved) {
     $dir = Get-StudioDirectory $Role
     $kind = Get-StudioKind $Role
-    $agents = @((Read-StudioHerdr @('agent','list')).agents)
+    $agents = @(Get-StudioAgents)
     Assert-StudioAssignments $agents $Saved
     $present = @($agents | Where-Object name -eq $Role)
     if ($present.Count -gt 1) { throw "Duplicate name $Role. No replacement started." }
@@ -306,7 +367,7 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
         return
     }
     $unassigned = @($agents | Where-Object {
-        $_.cwd -eq $dir -and $_.agent -eq $kind -and $_.name -notin $roles
+        $_.workspace_id -eq $Workspace -and $_.cwd -eq $dir -and $_.agent -eq $kind -and $_.name -notin $roles
     })
     if ($unassigned.Count) { throw "An unclaimed $kind client exists in the directory for $Role. Check its identity first." }
     foreach ($unknown in @($panes | Where-Object { $_.cwd -eq $dir -and -not $_.PSObject.Properties['agent'] })) {
@@ -329,7 +390,7 @@ function Connect-StudioRole([string]$Role, [string]$Workspace, [object[]]$Saved)
         $pane = $tab.root_pane.pane_id
     }
     Assert-StudioShell $pane
-    $latest = @((Read-StudioHerdr @('agent','list')).agents)
+    $latest = @(Get-StudioAgents)
     Assert-StudioAssignments $latest $Saved
     if (@($latest | Where-Object {
         $_.name -eq $Role -or $_.pane_id -eq $pane -or
@@ -429,14 +490,16 @@ function Assert-StudioPlan {
 }
 
 function Show-StudioStatus {
+    $failure = $null
     if (Test-StudioSession) {
         Assert-StudioRouting
         try {
             Get-StudioTeam | Format-Table Name,Pane,Tab,Client,Model,Effort,State -AutoSize | Out-Host
         } catch {
-            (Read-StudioHerdr @('agent','list')).agents | Where-Object name -in $roles |
+            $failure = $_
+            $directories = @($roles | ForEach-Object { Get-StudioDirectory $_ })
+            Get-StudioAgents | Where-Object { $_.name -in $roles -or ((!$_.name -or $_.name -eq 'lead') -and $_.cwd -in $directories) } |
                 Format-Table name,pane_id,tab_id,agent,agent_status -AutoSize | Out-Host
-            throw
         }
     } else { Write-Host 'The VideoEditor session is offline.' }
     if (Test-Path -LiteralPath (Join-Path $runDir 'state.json')) {
@@ -446,6 +509,7 @@ function Show-StudioStatus {
         Write-Host "Autopilot running = $($report.manager.running)   $($report.branch)   Open lead events = $($report.lead.open)"
         $report.milestones | Format-Table id,status,worker,attempt,review_round,title -AutoSize | Out-Host
     } else { Write-Host 'No saved Orchestra state.' }
+    if ($failure) { throw $failure }
 }
 
 function Start-StudioRun {
@@ -457,12 +521,18 @@ function Start-StudioRun {
         $present = @()
         if (Test-StudioSession) {
             Assert-StudioRouting
-            $live = @((Read-StudioHerdr @('agent','list')).agents)
-            Assert-StudioAssignments $live $saved
-            $present = @($live | Where-Object name -in $roles)
-            foreach ($active in $present) {
-                Assert-StudioIdentity (Get-StudioAgentEvidence $active $active.name) $saved
+            $live = @(Get-StudioAgents)
+            $repairs = @(Get-StudioNameRepairs $live $saved)
+            foreach ($item in $repairs) {
+                Read-StudioHerdr @('agent','rename',$item.Pane,$item.Name) | Out-Null
             }
+            if ($repairs.Count) {
+                $live = @(Get-StudioAgents)
+                if (@(Get-StudioNameRepairs $live $saved).Count) {
+                    throw 'Herdr did not confirm the recovered names. Inspect the VideoEditor tabs before resuming.'
+                }
+            }
+            $present = @($live | Where-Object name -in $roles)
         }
         if ($present.Count -ne $roles.Count -or (Compare-Object $roles $present.name)) {
             Write-Warning 'The live team is incomplete. Pausing only its verified manager before repairing missing roles.'
@@ -480,7 +550,7 @@ function Start-StudioRun {
     Assert-StudioRouting
     $current = Read-StudioOrchestra
     if (-not $current.manager.running) {
-        $workspace = Get-StudioWorkspace @((Read-StudioHerdr @('agent','list')).agents)
+        $workspace = Get-StudioWorkspace @(Get-StudioAgents)
         foreach ($role in $roles) {
             if ($role -in $workerNames) { Initialize-StudioCheckout $role }
             Connect-StudioRole $role $workspace $saved
