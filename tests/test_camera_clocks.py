@@ -8,9 +8,9 @@ from uuid import uuid4
 import numpy as np
 import pytest
 
-from videoeditor import editing, footage, storage
+from videoeditor import editing, footage, media, storage
 from videoeditor.media import FFMPEG, LOCAL, RATE, decode_audio, run
-from videoeditor.models import Choice, CutSettings, RenderRequest
+from videoeditor.models import Choice, CutSettings, PublicProblem, RenderRequest
 
 from .test_workflow import frame_hashes, level
 
@@ -117,3 +117,50 @@ def test_camera_clocks(tmp_path: Path, video_delay: float, audio_delay: float, t
     check_alignment(mixed, cut.duration, expected - trim)
     assert frame_hashes(clean) == frame_hashes(mixed)
     assert level(decode_audio(mixed, cut.duration), 0.1, 0.2, 440) > 0.004
+
+
+def test_missing_packets_cannot_shorten_a_reordered_camera(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale stream selection is an actual ffprobe success with zero packets."""
+    path = tmp_path / "camera.mov"
+    run(
+        [
+            *FFMPEG,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=192x108:r=60:d=6",
+            "-vf",
+            "select='lt(t,5)+eq(n,359)'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "3",
+            "-g",
+            "20",
+            "-sc_threshold",
+            "0",
+            str(path),
+        ],
+        30,
+    )
+    info = media.probe(path)
+    video = media.video_stream(info)
+    assert video and video.has_b_frames and media.seconds(info, video) < 5.1
+    missing = video.model_copy(update={"index": video.index + 1})
+    with pytest.raises(PublicProblem, match="video timestamps"):
+        media.camera_seconds(path, info, missing)
+    assert [event.message for event in caplog.records].count("camera_tail_retry") == 2
+    caplog.clear()
+    read = media.packet_end
+
+    def empty_seek(source: Path, index: int, offset: float) -> float | None:
+        # Reproduce an empty seek and let the retry read the actual terminal frame.
+        return read(source, index + 1 if offset > 0 else index, offset)
+
+    monkeypatch.setattr(media, "packet_end", empty_seek)
+    assert media.camera_seconds(path, info, video) == pytest.approx(6.0, abs=0.001)
+    assert [event.message for event in caplog.records].count("camera_tail_retry") == 1

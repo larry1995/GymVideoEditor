@@ -1,6 +1,7 @@
 """Use FFmpeg for local, unencrypted files only. All decoder arguments are explicit."""
 
 import hashlib
+import logging
 import math
 import os
 import shutil
@@ -24,6 +25,9 @@ from .models import Problem, PublicProblem
 if sys.platform == "win32":
     import _winapi
     import msvcrt
+
+logger = logging.getLogger(__name__)
+
 
 type Signal = npt.NDArray[np.float32]
 type Curve = npt.NDArray[np.float64]
@@ -305,13 +309,9 @@ class Tail(BaseModel):
     packets: list[Packet]
 
 
-def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
-    """A reordered VFR stream's declared duration can precede the last displayed frame."""
-    declared = seconds(info, video)
-    # Even equal nominal and average rates can hide a long hold before the last B-frame.
-    if not video.has_b_frames:
-        return declared
-    start = video.start_time if video.start_time is not None else info.format.start_time or 0.0
+def packet_end(path: Path, index: int, offset: float) -> float | None:
+    """Read presentation timestamps, keeping the last decode sample's terminal hold."""
+    seek = ["-read_intervals", f"{offset}%"] if offset > 0 else []
     tail = Tail.model_validate_json(
         run(
             [
@@ -320,9 +320,8 @@ def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
                 "error",
                 *LOCAL,
                 "-select_streams",
-                str(video.index),
-                "-read_intervals",
-                f"{max(0.0, start + declared - 2)}%",
+                str(index),
+                *seek,
                 "-show_entries",
                 "packet=pts_time,duration_time,flags",
                 "-of",
@@ -332,15 +331,36 @@ def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
             60,
         )
     )
-    # In MOV/MP4, durations follow decode order. The frame with the largest PTS can
-    # carry an earlier decode gap. Only the terminal sample supplies the final hold.
+    # In MOV/MP4, the frame with the largest PTS can carry an earlier decode gap.
     visible = [packet for packet in tail.packets if "D" not in packet.flags]
     stamps = [packet.pts_time for packet in visible if packet.pts_time is not None]
     if not stamps:
+        return None
+    return max(stamps) + (visible[-1].duration_time or 0)
+
+
+def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
+    """A reordered VFR stream's declared duration can precede the last displayed frame."""
+    declared = seconds(info, video)
+    # Even equal nominal and average rates can hide a long hold before the last B-frame.
+    if not video.has_b_frames:
         return declared
-    end = max(stamps) - start + (visible[-1].duration_time or 0)
-    # ffprobe reports individual fields to six decimal places.
-    return declared if end <= declared + 0.000002 else end
+    start = video.start_time if video.start_time is not None else info.format.start_time or 0.0
+    # A seek can report success with zero packets. Widen the read, then omit the seek.
+    for attempt, offset in enumerate((start + declared - 2, start + declared - 8, 0.0), 1):
+        last = packet_end(path, video.index, offset)
+        if last is not None:
+            end = last - start
+            # ffprobe reports individual fields to six decimal places.
+            return declared if end <= declared + 0.000002 else end
+        if attempt < 3:
+            logger.warning(
+                "camera_tail_retry",
+                extra={"attempt": attempt, "stream_index": video.index, "offset": max(0.0, offset)},
+            )
+    raise PublicProblem(
+        "Cannot verify the final video timestamps. Check the selected video stream and retry."
+    )
 
 
 def camera_input(path: Path, info: Probe, start: float) -> tuple[str, ...]:
