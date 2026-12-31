@@ -25,7 +25,7 @@ from .storage import now
 
 MIN_CYCLE_SAMPLES = 4
 MOTION_FLOOR = 0.004
-ANALYSIS_VERSION = 2
+ANALYSIS_VERSION = 3
 
 
 def current_analysis(clip: Clip) -> bool:
@@ -267,7 +267,7 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
     rotation = next((int(str(d["rotation"])) for d in video.side_data_list if "rotation" in d), 0)
     width, height = (video.height, video.width) if rotation % 180 else (video.width, video.height)
     progress(0.05, "Loading local pose model")
-    samples = sample_clip(root, path, duration, width / height, progress)
+    samples = sample_clip(root, path, video.index, duration, width / height, progress)
     progress(0.79, "Locating original audio peaks")
     has_audio = audio_stream(info) is not None
     impacts = gym_impacts(decode_room(path, info, duration)) if has_audio else ()
@@ -279,12 +279,12 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
         [
             *camera_input(path, info, 0),
             "-map",
-            "0:V:0",
+            f"0:{video.index}",
             "-map",
             "0:a:0?",
             "-vf",
             "scale=960:960:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-            "setsar=1," + color.video_filter(video.color_transfer, "cpu"),
+            "setsar=1," + color.camera_filter(video, "cpu"),
             *(["-af", room_filter(duration, 48000)] if has_audio else []),
             "-fps_mode:v",
             "passthrough",
@@ -356,5 +356,5 @@ def plan_cut(video: Footage, settings: CutSettings) -> Cut:
         accents=tuple(round(t - start, 3) for t in accents if start <= t <= start + length),
         note=note,
         # Keep unverifiable legacy pictures intact when a user renders the same cut again.
-        picture_version=4,
+        picture_version=5,
     )

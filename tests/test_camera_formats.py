@@ -260,3 +260,45 @@ def test_camera_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     with studio_client(tmp_path) as client:
         restored = Dashboard.model_validate(client.get("/api/studio").raise_for_status().json())
         assert len(restored.clips) == len(inputs)
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        ("lt(t,5)+eq(n,359)", 6.0),
+        ("lt(t,3)+not(mod(n,8))", 353 / 60),
+        ("lt(t,5)+eq(n,316)+eq(n,330)+eq(n,355)+eq(n,359)", 6.0),
+    ],
+)
+def test_reordered_tail(tmp_path: Path, selection: str, expected: float) -> None:
+    """The last shown sample can have a different decode time, hold and presentation time."""
+    source = tmp_path / "reordered.mov"
+    run(
+        [
+            *FFMPEG,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=192x108:r=60:d=6",
+            "-vf",
+            f"select='{selection}'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "3",
+            "-g",
+            "20",
+            "-sc_threshold",
+            "0",
+            str(source),
+        ],
+        30,
+    )
+    video = gym_preview.inspect(source).video
+    assert video.has_b_frames and video.duration == pytest.approx(expected, abs=0.001)
+    assert timing(source).frames[-1].best_effort_timestamp_time == pytest.approx(
+        expected - 1 / 60, abs=0.001
+    )
+    editing.verify_output(source, expected, False)

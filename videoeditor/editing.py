@@ -8,6 +8,7 @@ import stat
 from bisect import bisect_left
 from collections.abc import Iterator
 from contextlib import contextmanager
+from fractions import Fraction
 from io import BufferedReader
 from pathlib import Path
 from typing import NamedTuple
@@ -21,12 +22,12 @@ from .media import (
     LOCAL,
     audio_stream,
     camera_input,
+    camera_seconds,
     checked_media,
     open_readonly,
     probe,
     room_filter,
     run,
-    seconds,
     staging_directory,
     video_stream,
 )
@@ -328,7 +329,11 @@ def video_filter(aspect: Aspect) -> str:
 def verify_output(path: Path, duration: float, has_audio: bool) -> None:
     media = probe(path)
     stream = video_stream(media)
-    if not stream or stream.codec_name != "h264" or abs(seconds(media, stream) - duration) > 0.15:
+    if (
+        not stream
+        or stream.codec_name != "h264"
+        or abs(camera_seconds(path, media, stream) - duration) > 0.15
+    ):
         raise PublicProblem("Rendered video duration or codec failed validation.")
     audio = audio_stream(media)
     if bool(audio) != has_audio or (audio and audio.codec_name != "aac"):
@@ -366,7 +371,27 @@ def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect)
     video = video_stream(info)
     if video is None:
         raise PublicProblem("The original video stream is missing. Check the source file.")
-    grade = color.video_filter(video.color_transfer, "cpu")
+    grade = color.camera_filter(video, "cpu")
+    budget = max(180.0, cut.duration * 8)
+    if aspect == "source" and video.color_transfer in color.HDR_TRANSFERS:
+        # Full-resolution 4K HDR conversion can drop below 15 fps at camera rates of 120 fps.
+        rates = [
+            float(Fraction(rate))
+            for rate in (video.avg_frame_rate, video.r_frame_rate)
+            if re.fullmatch(r"[1-9]\d*/[1-9]\d*", rate)
+        ]
+        fps = (
+            (video.nb_frames / clip.analysis.duration)
+            if video.nb_frames
+            else next(iter(rates), 120.0)
+        )
+        budget = max(budget, cut.duration * min(240.0, fps) / 6)
+    if aspect == "portrait" and video.color_transfer in color.HDR_TRANSFERS:
+        # Bound the linear RGB surfaces to the largest visible layer before tone mapping.
+        grade = (
+            "scale=w='min(iw,1080)':h='min(ih,1920)':force_original_aspect_ratio=decrease:"
+            "force_divisible_by=2:flags=lanczos,setsar=1," + grade
+        )
     # Keep the actual end of the recording even when an older analysis undercounts VFR frames.
     limit = (
         ()
@@ -381,7 +406,7 @@ def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect)
                 *camera_input(path, info, cut.start),
                 *limit,
                 "-map",
-                "0:V:0",
+                f"0:{video.index}",
                 "-map",
                 "0:a:0?",
                 "-vf",
@@ -411,7 +436,7 @@ def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect)
                 *MP4_OUTPUT,
                 str(temp),
             ],
-            max(180, cut.duration * 8),
+            budget,
         )
         verify_output(temp, cut.duration, clip.analysis.has_audio)
         return publish_render(root, temp, result.name)

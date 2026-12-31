@@ -62,7 +62,7 @@ def pose_model(root: Path) -> bytes:
     return content
 
 
-def frames(path: Path) -> Iterator[Frame]:
+def frames(path: Path, video_index: int) -> Iterator[Frame]:
     """Sample from the first displayed frame, excluding any leading audio from the pose clock."""
     frame_size = SIZE * SIZE * 3
     filters = (
@@ -75,7 +75,7 @@ def frames(path: Path) -> Iterator[Frame]:
         "-i",
         str(path),
         "-map",
-        "0:V:0",
+        f"0:{video_index}",
         "-an",
         "-vf",
         filters,
@@ -137,6 +137,7 @@ def joints(points: Sequence[Point]) -> Joints | None:
 def sample_clip(
     root: Path,
     path: Path,
+    video_index: int,
     duration: float,
     ratio: float,
     progress: Progress,
@@ -151,7 +152,7 @@ def sample_clip(
     result: list[Sample] = []
     previous: Curve | None = None
     with mp.tasks.vision.PoseLandmarker.create_from_options(config) as detector:
-        for i, frame in enumerate(frames(path)):
+        for i, frame in enumerate(frames(path, video_index)):
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
             found = detector.detect_for_video(image, round(i * 1000 / FPS)).pose_landmarks
             pixels = frame[y : y + height : 4, x : x + width : 4, :].mean(axis=2) / 255

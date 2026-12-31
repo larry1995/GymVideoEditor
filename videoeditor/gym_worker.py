@@ -317,6 +317,7 @@ def build(root: Path, folder: Path, state: State, action: str) -> None:
     paths = tuple(original_path(root, i) for i in library)
     media = tuple(gym_preview.inspect(p) for p in paths)
     plan = gym_preview.selection(folder, paths, media)
+    # Keep verified revisions for identical decisions until an explicit regeneration.
     digest = hashlib.sha256(plan.model_dump_json().encode()).hexdigest()
     receipt = folder / "receipt.json"
     destination = directory(root, "exports", "Gym", folder.name)

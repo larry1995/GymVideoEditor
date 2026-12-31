@@ -1,5 +1,6 @@
 """Opt-in Windows integration for the standalone training-session worker on synthetic media."""
 
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -16,6 +17,7 @@ from videoeditor.media import FFMPEG, RATE, decode_audio, run
 from videoeditor.models import Record
 
 from .media_samples import video
+from .test_camera_clocks import camera
 
 
 class WorkerResult(Record):
@@ -99,7 +101,8 @@ def rotated_hlg(root: Path) -> Path:
 @pytest.mark.skipif(
     os.getenv("VIDEOEDITOR_TEST_GYM_CLI") != "1", reason="Opt-in PowerShell and HDR renderer check"
 )
-def test_worker_cli(tmp_path: Path) -> None:
+def test_worker_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VIDEOEDITOR_GYM_ENCODER", "libx264")
     work = tmp_path / "gym-worker"
     originals = tmp_path / "video"
     originals.mkdir()
@@ -111,7 +114,11 @@ def test_worker_cli(tmp_path: Path) -> None:
     assert invoke(tmp_path, "now").returncode == 1
     assert invoke(tmp_path, "regenerate", "../bad").returncode == 2
     items: list[gym_worker.Input] = []
-    for source in (rotated_hlg(tmp_path), video(tmp_path / "with-impact.mp4")):
+    for source in (
+        rotated_hlg(tmp_path),
+        video(tmp_path / "with-impact.mp4"),
+        camera(tmp_path, 0.5, 0),
+    ):
         hashes = fingerprints(source)
         name = hashes.digest + source.suffix
         source.rename(originals / name)
@@ -137,9 +144,86 @@ def test_worker_cli(tmp_path: Path) -> None:
     for preset, expected in zip(gym_preview.PRESETS, receipt.digests, strict=True):
         path = previous.parent / receipt.revision / f"{preset}.mp4"
         assert fingerprints(path).digest == expected
-        gym_preview.validate(path, 7.2)
-        audio = decode_audio(path, 7.2)
+        gym_preview.validate(path, 11.2)
+        audio = decode_audio(path, 11.2)
         assert np.max(np.abs(audio[:RATE])) < 0.001
         impact = np.flatnonzero(np.abs(audio) > 0.3)
         assert len(impact) > 0 and abs(impact[0] / RATE - 3.2) < 0.065
+        assert abs(impact[impact > 7.2 * RATE][0] / RATE - 8.0) < 0.065
     assert all(fingerprints(originals / i.name).checksum == i.checksum for i in items)
+    paths = tuple(originals / item.name for item in items)
+    sources = tuple(gym_preview.inspect(path) for path in paths)
+    plan = gym_preview.selection(session, paths, sources)
+    assert receipt.recipe == hashlib.sha256(plan.model_dump_json().encode()).hexdigest()
+    monkeypatch.setenv("VIDEOEDITOR_GYM_ENCODER", "h264_nvenc")
+    gym_worker.build(tmp_path, session, gym_worker.read_state(work), "now")
+    assert gym_worker.read_state(work).stage == "Verified existing previews"
+    assert (
+        gym_worker.Receipt.model_validate_json((session / "receipt.json").read_bytes()) == receipt
+    )
+
+
+def test_fractional_shot_clocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rounding each shot up to 30 fps must not push the last impact beyond the export."""
+    monkeypatch.setenv("VIDEOEDITOR_GYM_ENCODER", "libx264")
+    original = tmp_path / "repetitions.mp4"
+    run(
+        [
+            *FFMPEG,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=96x54:r=10:d=0.6",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=180x320:r=60:d=6.6",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=if(between(mod(t\,1.1)\,0.95\,0.98)\,0.85*sin(2*PI*900*t)\,0):s=48000:d=6.6",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-map",
+            "2:a",
+            "-disposition:v:0",
+            "0",
+            "-disposition:v:1",
+            "default",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            str(original),
+        ],
+        60,
+    )
+    shots = tuple(
+        gym_preview.Shot(clip=1, start=i * 1.1, duration=1.017, title="Training", detail="")
+        for i in range(6)
+    )
+    plan = gym_preview.Recipe(
+        sources=(original.stem,), day="Training", cuts={p: shots for p in gym_preview.PRESETS}
+    )
+    selected = gym_preview.inspect(original)
+    assert selected.video.index == 1 and selected.video.duration == pytest.approx(6.6)
+    path = gym_preview.render(
+        tmp_path,
+        (original,),
+        (selected,),
+        plan,
+        gym_preview.PRESETS[-1],
+        lambda _stage: None,
+    )
+    total = sum(s.duration for s in shots)
+    gym_preview.validate(path, total)
+    audio = decode_audio(path, total)
+    impulses = np.flatnonzero(np.abs(audio) > 0.3)
+    starts = impulses[np.r_[True, np.diff(impulses) > RATE // 2]] / RATE
+    np.testing.assert_allclose(starts, 0.95 + np.arange(6) * 1.017, rtol=0, atol=0.002)

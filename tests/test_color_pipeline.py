@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 from pydantic import BaseModel
 
-from videoeditor.color import Engine, video_filter
-from videoeditor.media import FFMPEG, LOCAL, run
+from videoeditor.color import Engine, camera_filter, video_filter
+from videoeditor.media import FFMPEG, LOCAL, probe, run, video_stream
 
 WIDTH = 672
 HEIGHT = 96
@@ -100,3 +100,87 @@ def test_camera_color_vulkan(tmp_path: Path) -> None:
     pq = convert(tmp_path, "smpte2084", "libplacebo")
     assert 95 < hlg[10] < 120
     assert 115 < pq[10] < 150
+
+
+def hdr_flags(movie: Path) -> tuple[bool, bool]:
+    side_data = run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            *LOCAL,
+            "-show_entries",
+            "frame_side_data=side_data_type:stream_side_data=side_data_type",
+            str(movie),
+        ],
+        30,
+    )
+    return b"Mastering display" in side_data, b"Content light level" in side_data
+
+
+@pytest.mark.skipif(
+    os.getenv("VIDEOEDITOR_TEST_FORMATS") != "1", reason="Opt-in HEVC camera metadata"
+)
+@pytest.mark.parametrize(("transfer", "tag"), [("arib-std-b67", 18), ("smpte2084", 16)])
+def test_hdr_metadata(tmp_path: Path, transfer: str, tag: int) -> None:
+    """Missing BT.2100 tags must not alter decoded pixels or send HDR hints to an SDR player."""
+    reference: bytes | None = None
+    for matrix, primaries in ((9, 9), (9, 2), (2, 9), (2, 2)):
+        original = tmp_path / f"camera-{matrix}-{primaries}.mov"
+        output = original.with_suffix(".mp4")
+        options = (
+            f"transfer={tag}:colorprim={primaries}:colormatrix={matrix}:log-level=error:pools=2:"
+            "frame-threads=2:repeat-headers=1:max-cll=1000,400:"
+            "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)"
+        )
+        run(
+            [
+                *FFMPEG,
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=25:d=0.3,format=yuv420p10le",
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-x265-params",
+                options,
+                "-tag:v",
+                "hvc1",
+                str(original),
+            ],
+            60,
+        )
+        video = video_stream(probe(original))
+        assert video and video.color_transfer == transfer and hdr_flags(original) == (True, True)
+        assert video.color_space == ("bt2020nc" if matrix == 9 else None)
+        assert video.color_primaries == ("bt2020" if primaries == 9 else None)
+        run(
+            [
+                *FFMPEG,
+                *LOCAL,
+                "-i",
+                str(original),
+                "-vf",
+                camera_filter(video, "cpu"),
+                "-c:v",
+                "libx264",
+                "-qp",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                str(output),
+            ],
+            60,
+        )
+        result = video_stream(probe(output))
+        assert (
+            result
+            and result.color_space == result.color_transfer == result.color_primaries == "bt709"
+        )
+        assert hdr_flags(output) == (False, False)
+        frame = run([*FFMPEG, *LOCAL, "-i", str(output), "-f", "rawvideo", "pipe:1"], 30)
+        if reference is None:
+            reference = frame
+        assert frame == reference and len(frame) == 8 * 320 * 180 * 3 // 2

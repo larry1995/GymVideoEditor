@@ -8,9 +8,20 @@ from shutil import disk_usage
 from threading import Timer
 from typing import Annotated, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import Field, StringConstraints
 
-from .media import FFMPEG, LOCAL, run
+from . import color
+from .media import (
+    FFMPEG,
+    LOCAL,
+    Probe,
+    Stream,
+    audio_stream,
+    camera_input,
+    camera_seconds,
+    run,
+    video_stream,
+)
 from .models import Problem, Record
 
 type Label = Annotated[str, StringConstraints(pattern=r"^[\w @+./×·&'-]{0,45}$")]
@@ -36,25 +47,11 @@ class Recipe(Record):
     cuts: dict[Preset, tuple[Shot, ...]]
 
 
-class Stream(BaseModel):
-    codec_type: str
-    codec_name: str = ""
-    width: int = 0
-    height: int = 0
-    color_transfer: str = ""
-    duration: float | None = None
-    start_time: float = 0
-    side_data_list: tuple[dict[str, object], ...] = ()
-
-
-class Media(BaseModel):
-    streams: tuple[Stream, ...]
-
-
 class Info(NamedTuple):
     video: Stream
     audio: Stream | None
     rotation: int
+    source: Probe
 
 
 def inspect(path: Path) -> Info:
@@ -67,23 +64,25 @@ def inspect(path: Path) -> Info:
             "-format_whitelist",
             "mov",
             "-show_entries",
-            "stream=codec_type,codec_name,width,height,duration,color_transfer,start_time:stream_side_data=rotation",
+            "stream=index,codec_type,codec_name,width,height,duration,color_transfer,color_space,"
+            "color_primaries,pix_fmt,start_time,has_b_frames,r_frame_rate,avg_frame_rate:"
+            "stream_side_data=rotation:stream_disposition=default,attached_pic,timed_thumbnails:"
+            "format=start_time,duration",
             "-of",
             "json",
             str(path),
         ],
         60,
     )
-    streams = Media.model_validate_json(raw).streams
-    videos = [s for s in streams if s.codec_type == "video" and s.codec_name in ("h264", "hevc")]
-    if len(videos) != 1 or not videos[0].duration:
-        raise Problem("Expected a single AVC or HEVC video with known duration.")
-    video = videos[0]
+    source = Probe.model_validate_json(raw)
+    primary = video_stream(source)
+    if not primary or primary.codec_name not in ("h264", "hevc") or not primary.duration:
+        raise Problem("Expected an AVC or HEVC camera track with known duration.")
+    video = primary.model_copy(update={"duration": camera_seconds(path, source, primary)})
     rotation = next(
         (int(str(x["rotation"])) % 360 for x in video.side_data_list if "rotation" in x), 0
     )
-    audio = next((s for s in streams if s.codec_type == "audio"), None)
-    return Info(video, audio, rotation)
+    return Info(video, audio_stream(source), rotation, source)
 
 
 def selection(folder: Path, paths: tuple[Path, ...], media: tuple[Info, ...]) -> Recipe:
@@ -183,17 +182,14 @@ def grade(preset: Preset) -> str:
     }[preset]
 
 
-def video_filters(info: Info, duration: float) -> str:
+def video_filters(info: Info, frames: int) -> str:
     rotation = {0: "", 90: "transpose=cclock,", 180: "hflip,vflip,", 270: "transpose=clock,"}
     if info.rotation not in rotation:
         raise Problem("Unsupported camera orientation.")
     v = info.video
     filters = f"fps=30,{rotation[info.rotation]}"
-    if v.color_transfer in ("arib-std-b67", "smpte2084"):
-        filters += (
-            "libplacebo=format=yuv420p:colorspace=bt709:color_primaries=bt709:"
-            "color_trc=bt709:range=tv:tonemapping=bt.2390:apply_dolbyvision=false,"
-        )
+    if v.color_transfer in color.HDR_TRANSFERS:
+        filters += color.camera_filter(v, "libplacebo") + ","
     width, height = (v.height, v.width) if info.rotation % 180 else (v.width, v.height)
     if (width, height) != (1080, 1920):
         filters += (
@@ -202,12 +198,12 @@ def video_filters(info: Info, duration: float) -> str:
         )
     return (
         filters + "format=yuv420p,setsar=1,tpad=stop_mode=clone:stop_duration=0.1,"
-        f"trim=duration={duration},setpts=PTS-STARTPTS"
+        f"trim=end_frame={frames},settb=1/30,setpts=N"
     )
 
 
 def validate(path: Path, length: float) -> None:
-    v, a, rotation = inspect(path)
+    v, a, rotation, _ = inspect(path)
     if (
         (v.codec_name, v.width, v.height, rotation) != ("h264", 1080, 1920, 0)
         or not a
@@ -217,6 +213,8 @@ def validate(path: Path, length: float) -> None:
     if (
         not v.duration
         or not a.duration
+        or a.start_time is None
+        or v.start_time is None
         or max(
             abs(v.duration - length),
             abs(a.duration - length),
@@ -263,38 +261,46 @@ def render(
     (output / "overlay.ass").write_text(overlays(preset, recipe), encoding="utf-8")
     cmd = [*FFMPEG, "-n", "-filter_complex_threads", "4"]
     filters: list[str] = []
-    inputs = ""
+    elapsed = 0.0
     for i, shot in enumerate(shots):
+        # Rounding each duration independently would accumulate drift over multiple lifts.
+        end = elapsed + shot.duration
+        frames = round(end * 30) - round(elapsed * 30)
+        samples = round(end * 48000) - round(elapsed * 48000)
+        if frames < 1:
+            raise Problem("A selected shot is shorter than one output frame. Extend the selection.")
+        elapsed = end
         m = media[shot.clip - 1]
         cmd.extend(
             [
                 "-noautorotate",
-                "-display_rotation:v:0",
+                f"-display_rotation:{m.video.index}",
                 "0",
                 "-threads",
                 "3",
                 *LOCAL,
                 "-format_whitelist",
                 "mov",
-                "-ss",
-                str(shot.start),
                 "-t",
                 str(shot.duration + 0.06),
-                "-i",
-                str(paths[shot.clip - 1]),
+                *camera_input(paths[shot.clip - 1], m.source, shot.start),
             ]
         )
-        filters.append(f"[{i}:v:0]{video_filters(m, shot.duration)}[v{i}]")
+        filters.append(f"[{i}:{m.video.index}]{video_filters(m, frames)}[v{i}]")
         sound = (
             f"[{i}:a:0]aresample=48000:async=1:first_pts=0"
             if m.audio
             else "anullsrc=r=48000:cl=stereo"
         )
         filters.append(
-            f"{sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration={shot.duration},asetpts=PTS-STARTPTS,afade=t=in:d=0.025,afade=t=out:st={max(0, shot.duration - 0.04)}:d=0.04[a{i}]"
+            f"{sound},aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=end_sample={samples},"
+            f"asetpts=N/SR/TB,afade=t=in:d=0.025,afade=t=out:st={max(0, shot.duration - 0.04)}:d=0.04[a{i}]"
         )
-        inputs += f"[v{i}][a{i}]"
-    filters.append(f"{inputs}concat=n={len(shots)}:v=1:a=1[raw][audio]")
+    # A combined concat pads the sound of each shot to its last video frame.
+    pictures = "".join(f"[v{i}]" for i in range(len(shots)))
+    sounds = "".join(f"[a{i}]" for i in range(len(shots)))
+    filters.append(f"{pictures}concat=n={len(shots)}:v=1:a=0,settb=1/30,setpts=N[raw]")
+    filters.append(f"{sounds}concat=n={len(shots)}:v=0:a=1,asetpts=N/SR/TB[audio]")
     filters.append(f"[raw]{grade(preset)},ass=overlay.ass,format=yuv420p[out]")
     encoder = os.getenv("VIDEOEDITOR_GYM_ENCODER", "libx264")
     codecs = {

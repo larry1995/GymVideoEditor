@@ -33,12 +33,17 @@ RATE = 16000
 
 
 class Stream(BaseModel):
+    index: int = Field(ge=0)
     codec_type: str
     codec_name: str | None = None
     has_b_frames: int = 0
+    nb_frames: int | None = None
     r_frame_rate: str = ""
     avg_frame_rate: str = ""
     color_transfer: str | None = None
+    color_primaries: str | None = None
+    color_space: str | None = None
+    pix_fmt: str | None = None
     start_time: float | None = None
     width: int = 0
     height: int = 0
@@ -257,13 +262,23 @@ def probe(path: Path) -> Probe:
 
 
 def video_stream(info: Probe) -> Stream | None:
-    return next(
-        (
-            s
-            for s in info.streams
-            if s.codec_type == "video" and not s.disposition.get("attached_pic")
-        ),
-        None,
+    """Use the full-length default camera, even when a small auxiliary track comes first."""
+    cameras = [
+        s
+        for s in info.streams
+        if s.codec_type == "video"
+        and not s.disposition.get("attached_pic")
+        and not s.disposition.get("timed_thumbnails")
+    ]
+    if len(cameras) < 2:
+        return next(iter(cameras), None)
+    preferred = [s for s in cameras if s.disposition.get("default")]
+    if len(preferred) == 1 and preferred[0].duration:
+        length = preferred[0].duration
+        if all(s.duration and s.duration <= length + 0.05 for s in cameras):
+            return preferred[0]
+    raise PublicProblem(
+        "Multiple video tracks without a clear full-length default. Import a single camera angle."
     )
 
 
@@ -293,7 +308,8 @@ class Tail(BaseModel):
 def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
     """A reordered VFR stream's declared duration can precede the last displayed frame."""
     declared = seconds(info, video)
-    if not video.has_b_frames or video.r_frame_rate == video.avg_frame_rate:
+    # Even equal nominal and average rates can hide a long hold before the last B-frame.
+    if not video.has_b_frames:
         return declared
     start = video.start_time if video.start_time is not None else info.format.start_time or 0.0
     tail = Tail.model_validate_json(
@@ -304,7 +320,7 @@ def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
                 "error",
                 *LOCAL,
                 "-select_streams",
-                "V:0",
+                str(video.index),
                 "-read_intervals",
                 f"{max(0.0, start + declared - 2)}%",
                 "-show_entries",
@@ -316,12 +332,15 @@ def camera_seconds(path: Path, info: Probe, video: Stream) -> float:
             60,
         )
     )
-    ends = (
-        packet.pts_time + (packet.duration_time or 0) - start
-        for packet in tail.packets
-        if packet.pts_time is not None and "D" not in packet.flags
-    )
-    return max(declared, max(ends, default=declared))
+    # In MOV/MP4, durations follow decode order. The frame with the largest PTS can
+    # carry an earlier decode gap. Only the terminal sample supplies the final hold.
+    visible = [packet for packet in tail.packets if "D" not in packet.flags]
+    stamps = [packet.pts_time for packet in visible if packet.pts_time is not None]
+    if not stamps:
+        return declared
+    end = max(stamps) - start + (visible[-1].duration_time or 0)
+    # ffprobe reports individual fields to six decimal places.
+    return declared if end <= declared + 0.000002 else end
 
 
 def camera_input(path: Path, info: Probe, start: float) -> tuple[str, ...]:
