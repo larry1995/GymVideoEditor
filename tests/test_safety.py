@@ -23,7 +23,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from videoeditor import api, immich, immich_media, network, providers
 from videoeditor.api import SERVER_LOOP, Dashboard, Imported, SystemStatus, create_app, launch_code
 from videoeditor.editing import picture_path, publish_render, render_batch, staging_file
-from videoeditor.footage import describe, plan_cut
+from videoeditor.footage import describe, plan_cut, preview_path
 from videoeditor.jobs import ingest_video
 from videoeditor.library import index_audio
 from videoeditor.media import FFMPEG, discard_upload, publish_upload, run, stage, stage_audio
@@ -322,11 +322,14 @@ def test_refresh_failures_keep_provider_text_private(
 def rendered(root: Path) -> Edit:
     initialize(root)
     source = video(root / "video" / "fixture.mp4")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     clip = Clip(
-        id=hashlib.sha256(source.read_bytes()).hexdigest(),
+        id=digest,
         name="fixture.mp4",
         created=now(),
-        analysis=describe([Sample(None, 0.5, 0.1, 0.0)] * (6 * FPS), 6, 320, 240, (), True),
+        analysis=describe(
+            [Sample(None, 0.5, 0.1, 0.0)] * (6 * FPS), 6, 320, 240, (), True
+        ).model_copy(update={"preview_sha256": digest}),
     )
     save_clip(root, clip, source)
     spec = RenderRequest.model_validate(
@@ -407,7 +410,7 @@ def test_session_preview_files_reject_links_and_populated_junctions(tmp_path: Pa
     root = tmp_path / "editor"
     edit = rendered(root)
     previews = root / "previews"
-    clip = previews / f"{edit.clip_id}.mp4"
+    clip = preview_path(root, get_clip(root, edit.clip_id)[1])
     clip.write_bytes(get_clip(root, edit.clip_id)[0].read_bytes())
     signal = percussion(tmp_path / "Fixture - Pulse.wav", 120, 20)
     data = signal.read_bytes()
@@ -560,8 +563,9 @@ def test_render_staging_rejects_directory_aliases(tmp_path: Path) -> None:
     assert (outside / name).read_bytes() == b"outside" and not (root / "exports" / name).exists()
 
 
+@pytest.mark.parametrize("sharing", ["shared", "link and member"])
 def test_album_changes_during_delivery_and_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, sharing: str
 ) -> None:
     edit = rendered(tmp_path)
     path = tmp_path / "exports" / edit.filename
@@ -569,6 +573,8 @@ def test_album_changes_during_delivery_and_retry(
     checksum = immich_media.fingerprints(path).checksum
     service = FastAPI()
     raw, edited, asset = uuid4(), uuid4(), uuid4()
+    member = immich.Member(user=immich.Item(id=uuid4()), role="owner")
+    viewer = immich.Member(user=immich.Item(id=uuid4()), role="viewer")
     events: list[str] = []
     uploads: list[bytes] = []
     original = immich.Original(
@@ -591,19 +597,25 @@ def test_album_changes_during_delivery_and_retry(
     def albums(request: Request) -> list[immich.Album]:
         assert request.headers["x-api-key"] == "fixture-key"
         events.append("albums")
+        before_upload = (
+            events[-2:] == ["lookup", "albums"] and not uploads and "restored" not in events
+        )
+        before_link = events[-2:] == ["inspect", "albums"] and events.count("inspect") == 1
         return [
             immich.Album(
                 id=raw,
                 albumName=immich.RAW_ALBUM,
-                shared=events[-2:] == ["lookup", "albums"]
-                and not uploads
-                and "restored" not in events,
+                albumUsers=[member],
+                hasSharedLink=False,
+                shared=sharing == "shared" and before_upload,
                 assetCount=0,
             ),
             immich.Album(
                 id=edited,
                 albumName=immich.EDITED_ALBUM,
-                shared=(events[-2:] == ["inspect", "albums"] and events.count("inspect") == 1)
+                albumUsers=[member, viewer] if sharing != "shared" and before_link else [member],
+                hasSharedLink=sharing != "shared" and before_upload,
+                shared=(sharing == "shared" and before_link)
                 or (events[-2:] == ["link", "albums"] and events.count("link") == 1),
                 assetCount=0,
             ),

@@ -95,7 +95,7 @@ def test_camera_clocks(tmp_path: Path, video_delay: float, audio_delay: float, t
     key = uuid4().hex
     clip = footage.analyze_clip(tmp_path, source, key, source.name, lambda _p, _m: None)
     assert any(abs(t - expected) < 0.03 for t in clip.analysis.impacts)
-    check_alignment(tmp_path / "previews" / (key + ".mp4"), 4, expected)
+    check_alignment(footage.preview_path(tmp_path, clip), 4, expected)
     settings = CutSettings()
     cut = footage.plan_cut(clip.analysis, settings).model_copy(
         update={"start": trim, "duration": 4 - trim}

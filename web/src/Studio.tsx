@@ -1,5 +1,5 @@
 import { StudioVideo } from "./Playback";
-import { useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   ArrowRight,
   AudioLines,
@@ -25,7 +25,17 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { clock, dateTime, percent, videoCount } from "./api";
+import {
+  canRetry,
+  clock,
+  dateTime,
+  percent,
+  problem,
+  read,
+  stopped,
+  stopReason,
+  videoCount,
+} from "./api";
 import { ClearState, Cover, External, SignalBars, TrackRow } from "./common";
 import { Trending } from "./Music";
 import {
@@ -34,6 +44,7 @@ import {
   type Aspect,
   type Clip,
   type Dashboard,
+  type Job,
   type Matches,
   type Mode,
   type MusicActions,
@@ -71,6 +82,8 @@ interface StudioProps {
   setOutput: (next: Output) => void;
   choose: (clip: Clip | undefined) => void;
   importVideo: (file: File) => void;
+  retryImport: ((id: string) => void) | null;
+  receiveClips: (clips: Clip[]) => void;
   discover: (source: string) => void;
   matches: Matches | undefined;
   matchError: string;
@@ -688,13 +701,73 @@ function Queue({
   );
 }
 
+function LocalImports({
+  retry,
+  clips,
+  receiveClips,
+}: {
+  retry: (id: string) => void;
+  clips: Clip[];
+  receiveClips: (clips: Clip[]) => void;
+}) {
+  const [items, setItems] = useState<Job[]>([]);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    async function refresh() {
+      try {
+        const jobs = await read<Job[]>("/jobs");
+        if (!active) return;
+        const local = jobs.filter((job) => job.kind === "browser" || job.kind === "inbox");
+        setItems(local.filter(canRetry));
+        setError("");
+        const known = new Set(clips.map((clip) => clip.id));
+        if (local.some((job) => job.status === "done" && !known.has(job.results[0]))) {
+          const studio = await read<Dashboard>("/studio");
+          if (active && studio.clips.some((clip) => !known.has(clip.id))) receiveClips(studio.clips);
+        }
+      } catch (err) {
+        if (active) setError(problem(err));
+      }
+    }
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 9000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [clips, receiveClips]);
+  if (error) return <p className="error">{error}</p>;
+  if (!items.length) return null;
+  return (
+    <details className="immich-sync">
+      <summary>Local imports to retry ({items.length})</summary>
+      <div className="transfer-list">
+        {items.map((job) => (
+          <div key={job.id}>
+            <div className="row between">
+              <b>
+                {job.kind === "inbox" ? "Video inbox" : "Browser upload"} · Attempt {job.attempt}
+              </b>
+              <button className="text-button" onClick={() => retry(job.id)}>
+                Retry
+              </button>
+            </div>
+            <p>{stopReason(job)}</p>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export function Studio(props: StudioProps) {
   const { clip, state, actions, choose, importVideo, tracks, discover } = props;
   const sync = state.transfers;
   const importing = sync.items.filter(
     (t) => t.direction === "import" && ["running", "queued"].includes(t.job.status),
   ).length;
-  const failed = sync.items.some((t) => t.job.status === "error");
+  const needsReview = sync.items.some((t) => stopped(t.job));
   return (
     <div className="page">
       <div className="heading">
@@ -724,13 +797,16 @@ export function Studio(props: StudioProps) {
           </button>
         </div>
       </div>
+      {props.retryImport && (
+        <LocalImports retry={props.retryImport} clips={state.clips} receiveClips={props.receiveClips} />
+      )}
       {state.immich.albums && (
         <button className="album-strip" onClick={() => actions.modal({ kind: "immich" })}>
           <Cloud size={20} />
           <span>
             <b>Gym_Raw</b>
             <small>
-              {sync.error || failed
+              {sync.error || needsReview
                 ? "Review transfers"
                 : importing
                   ? importing + " importing"

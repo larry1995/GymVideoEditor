@@ -5,6 +5,7 @@ import os
 import shutil
 from fractions import Fraction
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -157,7 +158,7 @@ def check_legacy_clock(root: Path, client: TestClient, clip: Clip, source: Path)
         db.execute(
             """UPDATE clips SET report=json_remove(
                 json_set(report,'$.analysis.duration',?,'$.analysis.protected_end',?),
-                '$.analysis.analysis_version') WHERE id=?""",
+                '$.analysis.analysis_version','$.analysis.preview_sha256') WHERE id=?""",
             (old, old, clip.id),
         )
     assert not footage.current_analysis(storage.get_clip(root, clip.id)[1])
@@ -168,14 +169,23 @@ def check_legacy_clock(root: Path, client: TestClient, clip: Clip, source: Path)
         "platform": "Instagram Reels",
         "choices": [{"track_id": None}],
     }
-    proxy = root / "previews" / (clip.id + ".mp4")
+    proxy = footage.preview_path(root, clip)
+    legacy = root / "previews" / (clip.id + ".mp4")
+    assert legacy != proxy
+    shutil.copyfile(proxy, legacy)
+    old_hash = hashlib.sha256(legacy.read_bytes()).hexdigest()
     previous = proxy.stat().st_mtime_ns
+    player = {"view": str(uuid4()), "source": f"/api/clips/{clip.id}/preview"}
+    client.put("/api/playback", json=player).raise_for_status()
     for attempt in range(2):
         response = client.post(f"/api/clips/{clip.id}/exports", json=request).raise_for_status()
         done = completed(client, Job.model_validate(response.json()))
         assert done.status == "done", done.message
         current = storage.get_clip(root, clip.id)[1]
         assert footage.current_analysis(current) and current.created == clip.created
+        assert footage.preview_path(root, current) == proxy
+        assert hashlib.sha256(legacy.read_bytes()).hexdigest() == old_hash
+        assert client.get(player["source"]).content == proxy.read_bytes()
         assert (previous == proxy.stat().st_mtime_ns) == (attempt == 1)
         previous = proxy.stat().st_mtime_ns
         edit = storage.get_edit(root, done.results[0])
@@ -184,6 +194,12 @@ def check_legacy_clock(root: Path, client: TestClient, clip: Clip, source: Path)
         assert len(timing(movie).frames) == len(timing(source).frames)
         sound = decode_audio(movie, 3.1)
         assert abs(sound[round(2.962 * RATE) : round(2.978 * RATE)]).max(initial=0) > 0.5
+    client.request("DELETE", "/api/playback", json=player).raise_for_status()
+    original_proxy = proxy.read_bytes()
+    proxy.write_bytes(b"unrelated synthetic recording")
+    assert client.get(player["source"]).status_code == 422
+    assert client.put("/api/playback", json={**player, "view": str(uuid4())}).status_code == 422
+    proxy.write_bytes(original_proxy)
 
 
 @pytest.mark.skipif(

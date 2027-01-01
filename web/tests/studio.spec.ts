@@ -1,6 +1,6 @@
 import { expect, test as base } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdir, readFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -23,6 +23,8 @@ const test = base.extend<{ studio: StudioFixture }>({
         VIDEOEDITOR_MUSIC_LIBRARY: "on",
         VIDEOEDITOR_MUSIC_AUTOSCAN: "off",
         VIDEOEDITOR_MUSICBRAINZ: "off",
+        VIDEOEDITOR_INCOMING: "",
+        VIDEOEDITOR_DATA: "",
         IMMICH_URL: "",
         IMMICH_API_KEY: "",
       },
@@ -87,6 +89,49 @@ test("keep studio access confined to the signed-in tab and origin", async ({ pag
   } finally {
     other.close();
   }
+});
+
+test("an open Studio shows completed inbox imports with automatic services off", async ({
+  page,
+  studio,
+}) => {
+  await page.goto(studio.url + "/launch#" + studio.code + "/studio");
+  await expect(page.getByLabel("Choose video file")).toBeAttached();
+  const inbox = resolve(studio.folder, "..", "VideoInbox");
+  await mkdir(inbox, { recursive: true });
+  await copyFile(resolve(studio.folder, "motion.mp4"), resolve(inbox, "Arrival.mp4"));
+  const recent = page.getByRole("combobox", { name: "Recent clips" });
+  await expect(recent.locator("option", { hasText: "Arrival.mp4" })).toHaveCount(1, { timeout: 60000 });
+  await expect(recent).toHaveValue("");
+});
+
+test("a cancelled video import ends monitoring and can be retried", async ({ page, studio }) => {
+  await page.goto(studio.url + "/launch#" + studio.code + "/studio");
+  await page.waitForURL(studio.url + "/");
+  const created = page.waitForResponse(studio.url + "/api/clips");
+  await page.getByLabel("Choose video file").setInputFiles(resolve(studio.folder, "motion.mp4"));
+  const { id } = (await (await created).json()) as { id: string };
+  const cancelled = page.waitForResponse(studio.url + "/api/jobs/" + id + "/cancel");
+  await page.getByRole("button", { name: "Cancel job" }).click({ timeout: 10000 });
+  expect(await (await cancelled).json()).toMatchObject({ status: "cancelled" });
+  await expect(page.locator(".processing")).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("Cancelled");
+  expect(await page.evaluate(() => sessionStorage.getItem("videoeditor-job"))).toBeNull();
+  await page.evaluate((jobId) => {
+    sessionStorage.setItem("videoeditor-job", JSON.stringify({ id: jobId, kind: "clip" }));
+  }, id);
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText("Cancelled");
+  expect(await page.evaluate(() => sessionStorage.getItem("videoeditor-job"))).toBeNull();
+  await expect(page.getByRole("alert").getByRole("button", { name: "Retry" })).toBeEnabled();
+  await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+  await page.getByText("Local imports to retry (1)").click();
+  await expect(page.locator(".transfer-list")).toContainText("Browser upload");
+  const retried = page.waitForResponse(studio.url + "/api/jobs/" + id + "/retry");
+  await page.locator(".transfer-list").getByRole("button", { name: "Retry" }).click();
+  expect((await retried).ok()).toBe(true);
+  await expect(page.locator(".preview video")).toBeVisible({ timeout: 90000 });
+  await expect(page.getByText("Local imports to retry (1)")).toHaveCount(0);
 });
 
 test("renew native playback past 60 seconds, seek and revoke on page exit", async ({

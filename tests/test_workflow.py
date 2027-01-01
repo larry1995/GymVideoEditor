@@ -26,7 +26,7 @@ from videoeditor.models import (
 )
 from videoeditor.pose import FPS, Joints, Sample
 from videoeditor.rhythm import analyze_audio
-from videoeditor.storage import edits
+from videoeditor.storage import edits, initialize
 
 from . import studio_client
 from .media_samples import percussion, video
@@ -122,8 +122,7 @@ def test_protected_cut_and_silent_tail(tmp_path: Path) -> None:
         ],
         30,
     )
-    (tmp_path / "incoming").mkdir()
-    (tmp_path / "exports").mkdir()
+    initialize(tmp_path)
     clip = Clip(id="a" * 32, name=source.name, created="2026-12-14", analysis=clean)
     original = picture(tmp_path, source, clip, cut, "source")
     old_cut = Cut.model_validate(cut.model_dump(exclude={"picture_version"}))

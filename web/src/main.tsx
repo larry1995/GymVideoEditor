@@ -18,7 +18,19 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
-import { downloadFile, flip, monitor, percent, problem, read, send, upload } from "./api";
+import {
+  canRetry,
+  downloadFile,
+  flip,
+  monitor,
+  percent,
+  problem,
+  read,
+  send,
+  stopped,
+  stopReason,
+  upload,
+} from "./api";
 import { Dialog } from "./common";
 import { Exports } from "./Exports";
 import { AddMetadata, Browse, TrackDetails } from "./Music";
@@ -64,7 +76,34 @@ const titles = {
 };
 const currentPage = (): Page =>
   pages.find((name) => name.toLowerCase() === location.hash.slice(1)) ?? "Studio";
-type Notice = { message: string; error: boolean };
+type Notice = { message: string; error: boolean; retry?: () => void };
+
+function CancelJob({ id }: { id: string }) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  async function cancel() {
+    setPending(true);
+    setError("");
+    try {
+      await send<Job>("/jobs/" + id + "/cancel", "POST", null);
+    } catch (err) {
+      setError(problem(err));
+      setPending(false);
+    }
+  }
+  return (
+    <>
+      <button className="button" disabled={pending} onClick={() => void cancel()}>
+        {pending ? "Cancelling…" : "Cancel job"}
+      </button>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </>
+  );
+}
 
 function App() {
   const [page, setPage] = useState<Page>(currentPage);
@@ -83,7 +122,7 @@ function App() {
   const [selected, setSelected] = useState<string[]>([]);
   const [cues, setCues] = useState<Record<string, number | null>>({});
   const [editId, setEditId] = useState<string | null>(null);
-  const [stage, setStage] = useState<Stage | null>(null);
+  const [stage, setStage] = useState<Stage | Job | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -112,6 +151,9 @@ function App() {
     if (request !== catalogRequest.current) return;
     setTracks((old) => (JSON.stringify(old) === JSON.stringify(catalog) ? old : catalog));
     setSelected((old) => old.filter((id) => catalog.some((t) => t.id === id && !t.blocked)));
+  }, []);
+  const receiveClips = useCallback((clips: Clip[]) => {
+    setState((previous) => (previous ? { ...previous, clips } : previous));
   }, []);
   async function refresh() {
     const [next] = await Promise.all([read<Dashboard>("/studio"), refreshTracks()]);
@@ -217,7 +259,18 @@ function App() {
   async function follow(id: string, kind: JobKind) {
     sessionStorage.setItem("videoeditor-job", JSON.stringify({ id, kind }));
     try {
-      const results = await monitor(id, setStage);
+      const job = await monitor(id, setStage);
+      if (stopped(job)) {
+        setNotice({
+          message: stopReason(job),
+          error: true,
+          retry: canRetry(job) ? () => retryJob(id, kind) : undefined,
+        });
+        // Release the pending marker before a retry can start, even on a restored tab.
+        if (job.kind === "import" || job.kind === "return") void refresh().catch(fail);
+        return;
+      }
+      const results = job.results;
       await refresh();
       if (kind === "clip") {
         chooseClip(results[0]);
@@ -254,6 +307,9 @@ function App() {
       setStage(null);
       fail(error);
     }
+  }
+  function retryJob(id: string, kind: JobKind) {
+    void runJob(send<Job>("/jobs/" + id + "/retry", "POST", null), kind);
   }
   function replace(edit: Edit) {
     remember(edit.clip_id);
@@ -380,6 +436,11 @@ function App() {
     >
       {notice.error ? <CircleAlert /> : <CircleCheck />}
       <span>{notice.message}</span>
+      {notice.retry && (
+        <button className="text-button" onClick={notice.retry}>
+          Retry
+        </button>
+      )}
       <button className="icon" aria-label="Dismiss" onClick={() => setNotice(null)}>
         <X />
       </button>
@@ -462,13 +523,11 @@ function App() {
           <ImmichPanel
             state={state}
             refresh={refresh}
-            choose={(id) => void runJob(send<Job>("/immich/videos/" + id, "POST", null), "clip")}
-            retry={(item) =>
-              void runJob(
-                send<Job>("/immich/transfers/" + item.job.id + "/retry", "POST", null),
-                item.direction === "import" ? "clip" : "return",
-              )
-            }
+            choose={(id, albumId) => {
+              const query = albumId ? "raw&album_id=" + encodeURIComponent(albumId) : "all";
+              void runJob(send<Job>("/immich/videos/" + id + "?scope=" + query, "POST", null), "clip");
+            }}
+            retry={(item) => retryJob(item.job.id, item.direction === "import" ? "clip" : "return")}
           />
         );
       case "ace":
@@ -611,6 +670,7 @@ function App() {
               cues,
               setCues,
               matchError,
+              receiveClips,
             }}
             choose={(clip: Clip | undefined) => chooseClip(clip?.id ?? null)}
             clip={active}
@@ -619,6 +679,7 @@ function App() {
             setPool={setFilter}
             configure={setSettings}
             importVideo={(file) => void runJob(upload<Job>("/clips", file), "clip")}
+            retryImport={stage ? null : (id) => retryJob(id, "clip")}
             discover={(s) => {
               setSource(s);
               navigate("Discover");
@@ -650,14 +711,9 @@ function App() {
             select={setEditId}
             replace={replace}
             deliver={(id, retryId) =>
-              void runJob(
-                send<Job>(
-                  retryId ? "/immich/transfers/" + retryId + "/retry" : "/exports/" + id + "/immich",
-                  "POST",
-                  null,
-                ),
-                "return",
-              )
+              retryId
+                ? retryJob(retryId, "return")
+                : void runJob(send<Job>("/exports/" + id + "/immich", "POST", null), "return")
             }
             connect={() => setModal({ kind: "immich" })}
             studio={() => navigate("Studio")}
@@ -704,6 +760,7 @@ function App() {
             <h3>{stage.message}</h3>
             <progress max={1} value={stage.progress} />
             <small>Local processing · {percent(stage.progress)}</small>
+            {"cancelable" in stage && stage.cancelable && <CancelJob key={stage.id} id={stage.id} />}
           </div>
         </div>
       )}

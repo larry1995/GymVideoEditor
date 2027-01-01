@@ -46,3 +46,4 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["live_immich: use an explicitly selected disposable server and editor fixture"]

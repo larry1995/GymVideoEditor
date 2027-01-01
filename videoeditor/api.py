@@ -18,7 +18,7 @@ from pathlib import Path
 from shutil import disk_usage
 from threading import Event, Lock
 from time import time
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Query, Request, UploadFile
@@ -28,12 +28,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock, Timeout
 from keyring.errors import KeyringError
-from pydantic import Field, StrictBool, ValidationError
+from pydantic import ValidationError
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import ace, collection, immich, phone, shared, transfers
+from . import ace, collection, gym_reconcile, immich, inbox, jobs, media, phone, shared, transfers
 from .catalog import (
     catalog,
     due_feeds,
@@ -52,9 +52,9 @@ from .downloads import (
     lossless_path,
     release_name,
 )
-from .editing import picture_path, render_batch, synchronize, verified_export
-from .footage import plan_cut
-from .jobs import Work, diagnostic, enqueue, ingest_video
+from .editing import picture_path, synchronize, verified_export
+from .footage import checked_preview, current_analysis, plan_cut, preview_path
+from .jobs import Work, diagnostic, enqueue
 from .library import index_audio, retag
 from .matching import popularity, recommendations, styles
 from .media import FFMPEG, InputFile, check_tools, run, stage, stage_audio
@@ -76,15 +76,17 @@ from .models import (
     PublicProblem,
     Record,
     RenderRequest,
+    SessionAssignment,
     Song,
     SourceStatus,
     Sync,
+    SystemSettings,
     Track,
+    VideoInbox,
 )
 from .playback import (
     PlaybackResponse,
     PreviewHandles,
-    checked_file,
     install_playback,
     music_preview,
 )
@@ -92,19 +94,25 @@ from .pose import Progress
 from .providers import Feed, feeds
 from .storage import (
     Media,
+    assign_session,
     check_extension,
     clips,
+    database,
     edits,
     get_audio,
     get_clip,
     get_edit,
     get_job,
     initialize,
+    list_jobs,
     normalized,
     original_audio,
     preferences,
     published,
+    require_space,
+    reserve_video_space,
     save_preferences,
+    system_settings,
     verified_music_file,
 )
 
@@ -113,16 +121,6 @@ DIST = Path(__file__).resolve().parents[1] / "web" / "dist"
 # A browser can close a media range mid-stream. Windows Proactor shutdown then raises 10054.
 SERVER_LOOP = "asyncio:SelectorEventLoop" if sys.platform == "win32" else "auto"
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
-
-
-class SystemSettings(Record):
-    """Full PUT payload. Concurrency is a worker limit and reserve_gb is in GiB."""
-
-    concurrency: int = Field(strict=True, ge=1, le=4)
-    encoder: Literal["auto", "cpu", "nvenc", "qsv", "amf"]
-    resolution: Literal["1080p", "4k"]
-    background: StrictBool
-    reserve_gb: int = Field(strict=True, ge=0, le=1024)
 
 
 class SystemStatus(Record):
@@ -134,15 +132,6 @@ class SystemStatus(Record):
     immich_online: bool
     subtitles: bool
     settings: SystemSettings
-
-
-def system_settings(root: Path) -> SystemSettings:
-    path = root / "system-settings.json"
-    if not path.exists():
-        return SystemSettings(
-            concurrency=1, encoder="auto", resolution="1080p", background=True, reserve_gb=5
-        )
-    return SystemSettings.model_validate_json(path.read_bytes())
 
 
 def available_encoders() -> tuple[str, ...]:
@@ -325,16 +314,32 @@ class Imported(Record):
     duplicate: bool
 
 
+class BrowserVideos(immich.Videos):
+    imported: tuple[UUID, ...]
+
+
+class BrowserSync(transfers.Overview):
+    completed: frozenset[str]
+
+
 class BrowserTrack(Track):
     styles: tuple[str, ...]
     popularity_score: float | None
 
 
+def video_chunks(root: Path, file: UploadFile) -> Iterator[bytes]:
+    while chunk := file.file.read(1024 * 1024):
+        require_space(root, len(chunk))
+        yield chunk
+
+
 def upload_source(root: Path, file: UploadFile, media: Media) -> InputFile:
     name = Path(file.filename or "").name
     check_extension(name, media)
-    receive = stage_audio if media == "audio" else stage
-    return receive(root, name, iter(partial(file.file.read, 1024 * 1024), b""))
+    if media == "video":
+        with reserve_video_space(root, file.size or 0):
+            return stage(root, name, video_chunks(root, file))
+    return stage_audio(root, name, iter(partial(file.file.read, 1024 * 1024), b""))
 
 
 def create_app(root: Path) -> FastAPI:
@@ -350,6 +355,7 @@ def create_app(root: Path) -> FastAPI:
     media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
     refresh_lock = Lock()
     scan_lock = Lock()
+    inbox_lock = Lock()
     import_lock = Lock()
     automatic = os.getenv("VIDEOEDITOR_REFRESH", "on") != "off"
     stop = Event()
@@ -442,14 +448,29 @@ def create_app(root: Path) -> FastAPI:
 
     def scheduled_ingest() -> None:
         while not stop.is_set():
-            if immich.status(root).albums and scan_lock.acquire(blocking=False):
+            if (
+                transfers.enabled()
+                and immich.status(root).albums
+                and scan_lock.acquire(blocking=False)
+            ):
                 try:
                     transfers.scan(root, media_pool)
-                except (Problem, KeyringError, ValidationError) as exc:
+                    if (root / "gym-worker" / "reconcile.sqlite3").is_file():
+                        gym_reconcile.tick(root)
+                except (OSError, sqlite3.Error, Problem, KeyringError, ValidationError) as exc:
                     logger.warning("immich_scan_failed", extra={"reason": type(exc).__name__})
                 finally:
                     scan_lock.release()
             stop.wait(transfers.SCAN_SECONDS)
+
+    def scheduled_inbox() -> None:
+        while not stop.wait(inbox.SETTLE_SECONDS):
+            try:
+                with inbox_lock:
+                    if inbox.video_settings(root).automatic:
+                        inbox.scan_video(root, media_pool)
+            except (OSError, sqlite3.Error, Problem, ValidationError) as exc:
+                logger.warning("video_inbox_failed", extra={"reason": type(exc).__name__})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -457,7 +478,8 @@ def create_app(root: Path) -> FastAPI:
         with studio_owner(root), media_pool, health_pool, closing(previews):
             initialize(root)
             transfers.recover(root, media_pool)
-            workers = []
+            jobs.recover(root, media_pool)
+            workers = [asyncio.create_task(asyncio.to_thread(scheduled_inbox))]
             if shared.enabled(root):
                 workers.append(asyncio.create_task(asyncio.to_thread(scheduled_music)))
             if automatic:
@@ -482,6 +504,8 @@ def create_app(root: Path) -> FastAPI:
     app.add_middleware(
         local_requests, session_key=session_key, playable=install_playback(app, previews)
     )
+
+    app.include_router(gym_reconcile.router(root))
 
     @app.exception_handler(Missing)
     async def missing(_: Request, exc: Missing) -> JSONResponse:
@@ -744,35 +768,109 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
     def audio_analysis(track_id: Key) -> AudioAnalysis:
         return get_audio(root, track_id)[1]
 
+    @app.get("/api/video/inbox")
+    def video_inbox() -> VideoInbox:
+        return inbox.video_settings(root)
+
+    @app.put("/api/video/inbox")
+    def set_video_inbox(value: VideoInbox) -> VideoInbox:
+        with inbox_lock:
+            return inbox.configure_video(root, value)
+
+    @app.post("/api/video/inbox/scan")
+    def scan_video_inbox() -> list[Job]:
+        with inbox_lock:
+            return inbox.scan_video(root, media_pool)
+
     @app.post("/api/clips")
     def add_clip(file: UploadFile) -> Job:
-        upload = upload_source(root, file, "video")
-        return enqueue(root, media_pool, partial(ingest_video, root, upload))
+        # Check free space and finish staging before the next local copy can spend it.
+        with inbox_lock:
+            upload = upload_source(root, file, "video")
+        return jobs.queue_video(root, media_pool, upload, "browser")
+
+    @app.put("/api/clips/{clip_id}/session")
+    def move_clip(clip_id: Key, value: SessionAssignment) -> Clip:
+        return assign_session(root, clip_id, value.session)
+
+    @app.get("/api/clips/{clip_id}/thumbnail")
+    def clip_thumbnail(clip_id: Key) -> Response:
+        _, clip = get_clip(root, clip_id)
+        path = preview_path(root, clip)
+        with checked_preview(root, clip):
+            image = run(
+                [
+                    *FFMPEG,
+                    *media.LOCAL,
+                    "-format_whitelist",
+                    "mov",
+                    "-i",
+                    str(path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=320:320:force_original_aspect_ratio=decrease",
+                    "-c:v",
+                    "mjpeg",
+                    "-f",
+                    "image2pipe",
+                    "pipe:1",
+                ],
+                30,
+            )
+        if not image:
+            raise PublicProblem("No thumbnail frame. Reimport this video.")
+        return Response(image, media_type="image/jpeg")
+
+    def original_clip(clip_id: Key) -> Iterator[BufferedReader]:
+        path, clip = get_clip(root, clip_id)
+        if path.parent != root / "video":
+            raise PublicProblem("Unexpected original location. Check the library.")
+        with media.checked_media(path) as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != clip.id:
+                raise PublicProblem("The original video changed. Restore it before downloading.")
+            source.seek(0)
+            yield source
+
+    @app.get("/api/clips/{clip_id}/original")
+    def download_clip(
+        clip_id: Key, video: Annotated[BufferedReader, Depends(original_clip)]
+    ) -> FileResponse:
+        _, clip = get_clip(root, clip_id)
+        return PlaybackResponse(video, clip.name)
 
     def clip_file(clip_id: Key, grant: Preview) -> Iterator[BufferedReader]:
         if grant is not None:
             yield grant
             return
         _, clip = get_clip(root, clip_id)
-        with checked_file(root, root / "previews" / f"{clip.id}.mp4") as video:
+        with checked_preview(root, clip) as video:
             yield video
 
     @app.get("/api/clips/{clip_id}/preview")
     def preview(video: Annotated[BufferedReader, Depends(clip_file)]) -> FileResponse:
         return PlaybackResponse(video, None)
 
+    def editing_clip(clip_id: Key) -> Clip:
+        """Serialize a legacy clock upgrade with imports and renders before computing any cut."""
+        _, clip = get_clip(root, clip_id)
+        if current_analysis(clip):
+            return clip
+        media_pool.submit(jobs.refresh_saved, root, clip_id, lambda _value, _msg: None).result()
+        return get_clip(root, clip_id)[1]
+
     @app.post("/api/clips/{clip_id}/cut")
     def cut(clip_id: Key, settings: CutSettings) -> Cut:
-        return plan_cut(get_clip(root, clip_id)[1].analysis, settings)
+        return plan_cut(editing_clip(clip_id).analysis, settings)
 
     @app.post("/api/clips/{clip_id}/matches")
     def matches(clip_id: Key, options: MatchRequest) -> MatchResult:
-        return recommendations(root, get_clip(root, clip_id)[1], options)
+        return recommendations(root, editing_clip(clip_id), options)
 
     @app.get("/api/clips/{clip_id}/timing/{track_id}")
     def full_clip_timing(clip_id: Key, track_id: Key) -> Sync:
         """Audition a local track using the same full-length automatic cue as the export."""
-        cut = plan_cut(get_clip(root, clip_id)[1].analysis, CutSettings())
+        cut = plan_cut(editing_clip(clip_id).analysis, CutSettings())
         track = track_by_id(catalog(root), track_id)
         _, analysis = get_audio(root, track_id)
         choice = Choice(track_id=track_id, cue=None)
@@ -781,7 +879,24 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
     @app.post("/api/clips/{clip_id}/exports")
     def build(clip_id: Key, options: RenderRequest) -> Job:
         get_clip(root, clip_id)
-        return enqueue(root, media_pool, partial(render_batch, root, clip_id, options))
+        return jobs.queue_render(root, media_pool, clip_id, options)
+
+    @app.get("/api/jobs")
+    def history() -> list[Job]:
+        return list_jobs(root)
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def stop_job(job_id: Key) -> Job:
+        return jobs.cancel(root, job_id)
+
+    @app.post("/api/jobs/{job_id}/retry")
+    def retry_job(job_id: Key) -> Job:
+        previous = get_job(root, job_id)
+        if not previous.retryable:
+            return previous
+        if previous.kind in ("import", "return"):
+            return transfers.resubmit(root, media_pool, job_id, previous.status)
+        return jobs.resume(root, media_pool, job_id, ("error", "cancelled"))
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: Key) -> Job:
@@ -867,10 +982,10 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         return transfers.summary(root)
 
     @app.post("/api/immich/sync")
-    def sync_immich() -> transfers.Overview:
+    def sync_immich() -> BrowserSync:
         with scan_lock:
-            transfers.scan(root, media_pool)
-        return transfers.summary(root)
+            scan = transfers.scan_raw(root, media_pool)
+            return BrowserSync(**transfers.summary(root).model_dump(), completed=scan.completed)
 
     @app.post("/api/immich/transfers/{job_id}/retry")
     def retry_transfer(job_id: Key) -> Job:
@@ -881,14 +996,25 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         return transfers.queue_return(root, media_pool, edit_id)
 
     @app.get("/api/immich/videos")
-    def immich_videos(params: Request) -> immich.Videos:
-        albums = immich.status(root).albums
-        return immich.search(
-            immich.connect(root),
+    def immich_videos(params: Request) -> BrowserVideos:
+        client = immich.connect(root)
+        scope = params.query_params.get("scope", "raw")
+        if scope not in ("raw", "all"):
+            raise PublicProblem("Choose Gym_Raw or All videos.")
+        page = immich.search(
+            client,
             params.query_params.get("q", ""),
             params.query_params.get("cursor"),
-            albums.raw if albums and params.query_params.get("scope") != "all" else None,
+            None if scope == "all" else immich.checked_albums(root, client).raw,
         )
+        # Labels are hints only. Opening an alias still validates the selected album and bytes.
+        with database(root) as db:
+            imported = tuple(
+                item.id
+                for item in page.items
+                if (job := jobs.content_job(db, item.checksum)) and job.status == "done"
+            )
+        return BrowserVideos(items=page.items, next=page.next, imported=imported)
 
     @app.get("/api/immich/videos/{asset_id}/thumbnail")
     def thumbnail(asset_id: UUID) -> Response:
@@ -900,8 +1026,17 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         return transfers.verify_original(root, asset_id)
 
     @app.post("/api/immich/videos/{asset_id}")
-    def use_asset(asset_id: UUID) -> Job:
-        return transfers.queue_import(root, media_pool, asset_id)
+    def use_asset(asset_id: UUID, params: Request) -> Job:
+        scope = params.query_params.get("scope", "raw")
+        selected = params.query_params.get("album_id")
+        if scope == "raw":
+            albums = immich.status(root).albums
+            if not albums or (selected is not None and selected != str(albums.raw)):
+                raise PublicProblem("The selected Gym_Raw album changed. Refresh and select again.")
+            return transfers.queue_import(root, media_pool, asset_id, str(albums.raw))
+        if scope != "all" or selected is not None:
+            raise PublicProblem("Choose Gym_Raw or All videos.")
+        return transfers.queue_import(root, media_pool, asset_id, "")
 
     @app.post("/api/ace")
     def generate(options: ace.Generate) -> Job:

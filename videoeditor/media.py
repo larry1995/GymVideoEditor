@@ -1,15 +1,18 @@
 """Use FFmpeg for local, unencrypted files only. All decoder arguments are explicit."""
 
+import ctypes
 import hashlib
 import logging
 import math
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from io import BufferedReader
 from pathlib import Path
 from typing import NamedTuple
@@ -86,6 +89,9 @@ class InputFile(NamedTuple):
     identity: os.stat_result
 
 
+_decoding: ContextVar[BufferedReader] = ContextVar("decoding_upload")
+
+
 def check_tools() -> None:
     for name in ("ffmpeg", "ffprobe"):
         if not shutil.which(name):
@@ -109,19 +115,30 @@ def run(args: list[str], timeout: float) -> bytes:
         ) from exc
 
 
-def open_readonly(name: str, flags: int) -> int:
-    """Hold a Windows read share only, denying writes and renames through the transfer."""
-    if sys.platform == "win32":
+if sys.platform == "win32":
+
+    def _windows_reader(name: str, access: int) -> int:
         # FILE_SHARE_READ and FILE_FLAG_OPEN_REPARSE_POINT apply to the actual handle.
-        handle = _winapi.CreateFile(
-            name, _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 0x00200000, 0
-        )
+        handle = _winapi.CreateFile(name, access, 1, 0, _winapi.OPEN_EXISTING, 0x00200000, 0)
         try:
             return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
         except OSError:
             _winapi.CloseHandle(handle)
             raise
+
+
+def open_readonly(name: str, flags: int) -> int:
+    """Hold a Windows read share only, denying writes and renames through the transfer."""
+    if sys.platform == "win32":
+        return _windows_reader(name, _winapi.GENERIC_READ)
     return os.open(name, flags | os.O_NOFOLLOW)
+
+
+def _open_for_move(name: str, flags: int) -> int:
+    if sys.platform == "win32":
+        # DELETE authorizes a rename by this handle. Sharing still permits reads only.
+        return _windows_reader(name, _winapi.GENERIC_READ | 0x10000)
+    return open_readonly(name, flags)
 
 
 @contextmanager
@@ -145,24 +162,38 @@ def staging_directory(directory: Path) -> Iterator[Path]:
             _winapi.CloseHandle(handle)
 
 
+def checked_media(path: Path) -> AbstractContextManager[BufferedReader]:
+    return _checked_media(path, open_readonly)
+
+
+def _check_identity(path: Path, source: BufferedReader) -> None:
+    info = os.fstat(source.fileno())
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or not os.path.samestat(info, path.lstat())
+    ):
+        raise PublicProblem("Media file linked or exchanged. Restore it and retry.")
+
+
 @contextmanager
-def checked_media(path: Path) -> Iterator[BufferedReader]:
+def _checked_media(path: Path, opener: Callable[[str, int], int]) -> Iterator[BufferedReader]:
     """Open the canonical, unlinked file while its parent cannot be exchanged."""
     with staging_directory(path.parent):
         if path.is_junction() or path.is_symlink() or path.resolve() != path or not path.is_file():
             raise PublicProblem("Restore the local media file and retry.")
-        with open(str(path), "rb", opener=open_readonly) as source:
-            info = os.fstat(source.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_nlink != 1
-                or not os.path.samestat(info, path.lstat())
-            ):
-                raise PublicProblem("Media file linked or exchanged. Restore it and retry.")
+        with open(str(path), "rb", opener=opener) as source:
+            _check_identity(path, source)
             yield source
 
 
 def encode_preview(root: Path, name: str, arguments: list[str], timeout: float) -> Path:
+    with staged_preview(root, name, arguments, timeout):
+        return root / "previews" / name
+
+
+@contextmanager
+def staged_preview(root: Path, name: str, arguments: list[str], timeout: float) -> Iterator[Path]:
     """Stage both preview formats privately so FFmpeg never truncates an existing link."""
     with (
         staging_directory(root / "incoming") as incoming,
@@ -172,54 +203,110 @@ def encode_preview(root: Path, name: str, arguments: list[str], timeout: float) 
         temp = incoming / f"{uuid4().hex}{output.suffix}"
         try:
             run([*FFMPEG, *LOCAL, *arguments, str(temp)], timeout)
+            yield temp
             temp.replace(output)
         finally:
             temp.unlink(missing_ok=True)
-        return output
+
+
+def verified_upload(upload: InputFile) -> AbstractContextManager[BufferedReader]:
+    return _verified_upload(upload, open_readonly)
 
 
 @contextmanager
-def verified_upload(upload: InputFile) -> Iterator[BufferedReader]:
+def _verified_upload(
+    upload: InputFile, opener: Callable[[str, int], int]
+) -> Iterator[BufferedReader]:
     """Bind processing to the original file object and bytes received during staging."""
-    with checked_media(upload.temp) as source:
+    with _checked_media(upload.temp, opener) as source:
         if (
             not os.path.samestat(os.fstat(source.fileno()), upload.identity)
             or hashlib.file_digest(source, "sha256").hexdigest() != upload.digest
         ):
             raise PublicProblem("Staged upload changed. Import the original file again.")
+        _check_identity(upload.temp, source)
         source.seek(0)
         yield source
 
 
+def verify_original(path: Path, digest: str) -> None:
+    """Require an independent regular file and rehash the pinned bytes on every retry."""
+    try:
+        with checked_media(path) as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                raise PublicProblem("Original differs from the upload. Check the library.")
+            _check_identity(path, source)
+    except OSError as exc:
+        raise PublicProblem("Cannot verify the original. Check the file and permissions.") from exc
+
+
+def _move_original(source: BufferedReader, destination: Path) -> None:
+    """One no-replace rename. A process exit can never strand a pair of hard links."""
+    if sys.platform == "win32":
+        # FILE_RENAME_INFO: ReplaceIfExists=false, no root handle, byte length, UTF-16 name.
+        name = str(destination.absolute()).encode("utf-16-le")
+        info = struct.pack("@IPI", 0, 0, len(name)) + name + b"\0\0"
+        rename = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+        rename.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        if not rename(msvcrt.get_osfhandle(source.fileno()), 3, info, len(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source.name), os.fsencode(destination)
+    if sys.platform == "darwin":
+        status = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+    elif hasattr(libc, "renameat2"):
+        status = libc.renameat2(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise PublicProblem("Atomic publication is unavailable. Use a supported local filesystem.")
+    if status:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def publish_upload(upload: InputFile, destination: Path) -> None:
-    """Create a name for the pinned file without overwriting any existing original."""
-    with verified_upload(upload) as source, staging_directory(destination.parent):
-        try:
-            destination.hardlink_to(upload.temp)
-        except FileExistsError:
-            with checked_media(destination) as original:
-                if hashlib.file_digest(original, "sha256").hexdigest() != upload.digest:
-                    raise PublicProblem(
-                        "Original differs from the upload. Check the library."
-                    ) from None
-            return
-        info = os.fstat(source.fileno())
-        if info.st_nlink != 2 or not os.path.samestat(info, destination.lstat()):
-            raise PublicProblem("Upload changed during publication. Check the library.")
+    """Keep both directories pinned while upgrading the decoder's read-only handle."""
+    with staging_directory(destination.parent):
+        reader = _decoding.get(None)
+        if reader is not None and reader.name == str(upload.temp):
+            # FFmpeg cannot share a handle with DELETE access. Verify again after reopening.
+            reader.close()
+        with _verified_upload(upload, _open_for_move) as source:
+            try:
+                _move_original(source, destination)
+            except FileExistsError:
+                verify_original(destination, upload.digest)
+                return
+            _check_identity(destination, source)
 
 
 def discard_upload(upload: InputFile) -> None:
     """Remove only our own staging name, never a replacement left in its place."""
     with staging_directory(upload.temp.parent):
-        if upload.temp.exists() and os.path.samestat(upload.identity, upload.temp.lstat()):
+        try:
+            current = upload.temp.lstat()
+        except FileNotFoundError:
+            return
+        if current.st_nlink == 1 and os.path.samestat(upload.identity, current):
             upload.temp.unlink()
 
 
 @contextmanager
+def decoding_upload(upload: InputFile) -> Iterator[None]:
+    """A durable worker retains its verified input on failure for an explicit retry."""
+    with verified_upload(upload) as source:
+        token = _decoding.set(source)
+        try:
+            yield
+        finally:
+            _decoding.reset(token)
+
+
+@contextmanager
 def processing_upload(upload: InputFile) -> Iterator[None]:
-    """Verify before invoking decoders and hold the input stable until processing finishes."""
+    """A synchronous import relinquishes its own staging name on exit."""
     try:
-        with verified_upload(upload):
+        with decoding_upload(upload):
             yield
     finally:
         discard_upload(upload)
@@ -250,6 +337,7 @@ def stage_at(directory: Path, name: str, chunks: Iterable[bytes]) -> InputFile:
                 if not handle.tell():
                     raise PublicProblem("The file is empty. Choose a complete recording.")
                 handle.flush()
+                os.fsync(handle.fileno())
                 identity = os.fstat(handle.fileno())
             complete = True
             return InputFile(digest.hexdigest(), Path(name).name, temp, identity)
@@ -258,13 +346,32 @@ def stage_at(directory: Path, name: str, chunks: Iterable[bytes]) -> InputFile:
                 temp.unlink()
 
 
+def probe_format(path: Path) -> str:
+    """The only demuxer allowed for this filename, including after publication."""
+    suffix = path.suffix.lower()
+    match suffix:
+        case ".mov" | ".mp4" | ".m4v" | ".m4a":
+            return "mov"
+        case ".mkv" | ".webm":
+            return "matroska"
+        case ".avi" | ".mp3" | ".flac" | ".wav" | ".aac":
+            return suffix[1:]
+        case _:
+            raise PublicProblem(
+                "Unsupported media container. Select an original video or audio file."
+            )
+
+
 def probe(path: Path) -> Probe:
+    """Reject playlists and mismatched containers before a demuxer can open other files."""
     raw = run(
         [
             "ffprobe",
             "-v",
             "error",
             *LOCAL,
+            "-format_whitelist",
+            probe_format(path),
             "-show_streams",
             "-show_format",
             "-of",

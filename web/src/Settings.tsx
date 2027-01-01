@@ -1,7 +1,19 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Check, Cloud, Database, LoaderCircle, Plus, RefreshCw, Search, X } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
-import { clock, dateTime, flip, percent, problem, read, send, videoCount } from "./api";
+import {
+  canRetry,
+  clock,
+  dateTime,
+  flip,
+  percent,
+  problem,
+  read,
+  send,
+  stopped,
+  stopReason,
+  videoCount,
+} from "./api";
 import { ClearState, External } from "./common";
 import {
   genres,
@@ -300,6 +312,24 @@ function PhoneSetup() {
   );
 }
 
+function cameraTime(item: Videos["items"][number]): string {
+  // Keep the camera's calendar day even when the browser is in another time zone.
+  return (item.localDateTime ?? item.fileCreatedAt).slice(0, 16).replace("T", " ");
+}
+
+function cameraDay(item: Videos["items"][number]): string {
+  return cameraTime(item).slice(0, 10);
+}
+
+function importLabel(transfer: Transfer | undefined): string {
+  if (!transfer) return "Import";
+  const { job } = transfer;
+  if (job.status === "done") return "Open clip";
+  if (!stopped(job)) return "Importing · " + percent(job.progress);
+  if (!canRetry(job)) return "Import again";
+  return job.status === "cancelled" ? "Cancelled · Retry" : "Failed · Retry";
+}
+
 export function ImmichPanel({
   state,
   refresh,
@@ -308,24 +338,31 @@ export function ImmichPanel({
 }: {
   state: Dashboard;
   refresh: () => Promise<void>;
-  choose: (id: string) => void;
+  choose: (id: string, albumId: string) => void;
   retry: (item: Transfer) => void;
 }) {
   const [loading, setLoading] = useState(false);
-  const [results, setResults] = useState<Videos>();
+  const [results, setResults] = useState<Videos & { albumId: string; paged: boolean }>();
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState("raw");
   const [day, setDay] = useState("");
   const [submitted, setSubmitted] = useState("");
   const sync = state.transfers;
+  // Aliases share one content job. A label never authorizes a retry in another scope.
+  const completed = new Set(
+    sync.items.flatMap((t) =>
+      t.direction === "import" && t.job.status === "done" && t.checksum ? [t.checksum] : [],
+    ),
+  );
   const albums = state.immich.albums;
-  const groupDay = (stamp: string) =>
-    new Date(stamp).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-  const dates = [...new Set(results?.items.map((item) => groupDay(item.fileCreatedAt)))];
-  const items = results?.items.filter((item) => !day || groupDay(item.fileCreatedAt) === day);
+  const canSearch = Boolean(albums) || scope === "all";
+  const dates = [...new Set(results?.items.map(cameraDay))];
+  const items = results?.items.filter((item) => !day || cameraDay(item) === day);
   const [error, setError] = useState("");
   const [settings, showSettings] = useState(!state.immich.configured);
   async function search(q: string, cursor: string | null) {
+    if (scope === "raw" && !albums) return;
+    const albumId = scope === "raw" && albums ? albums.raw : "";
     setLoading(true);
     setError("");
     try {
@@ -335,7 +372,15 @@ export function ImmichPanel({
       setSubmitted(q);
       if (!cursor) setDay("");
       setResults((prev) =>
-        cursor && prev ? { ...response, items: [...prev.items, ...response.items] } : response,
+        cursor && prev?.albumId === albumId
+          ? {
+              ...response,
+              albumId,
+              paged: true,
+              items: [...prev.items, ...response.items],
+              imported: [...prev.imported, ...response.imported],
+            }
+          : { ...response, albumId, paged: false },
       );
     } catch (err) {
       setError(problem(err));
@@ -347,20 +392,31 @@ export function ImmichPanel({
     if (!settings && state.immich.configured) {
       setResults(undefined);
       setQuery("");
-      void search("", null);
+      if (canSearch) void search("", null);
     }
   }, [settings, state.immich.configured, scope, albums?.raw]);
   useEffect(() => {
-    if (settings || loading || scope !== "raw" || query || submitted || day || !results) return;
+    if (settings || loading || scope !== "raw" || query || submitted || day || !results || results.paged)
+      return;
     if (sync.found !== null && sync.found !== results.items.length) void search("", null);
   }, [sync.found]);
   async function syncNow() {
     setLoading(true);
     setError("");
     try {
-      await send("/immich/sync", "POST", null);
+      const scan = await send<{ completed: string[] }>("/immich/sync", "POST", null);
+      // A verified local alias has no remote transfer. Keep the loaded pages and selected scope.
+      const known = new Set(scan.completed);
+      setResults((current) => {
+        if (!current) return current;
+        const imported = new Set(current.imported);
+        for (const item of current.items) {
+          if (known.has(item.checksum)) imported.add(item.id);
+        }
+        return { ...current, imported: [...imported] };
+      });
       await refresh();
-      await search(query, null);
+      if (!day && !submitted && !query && !results?.paged) await search("", null);
     } catch (err) {
       setError(problem(err));
     } finally {
@@ -400,6 +456,7 @@ export function ImmichPanel({
       await send("/immich", "DELETE", null);
       await refresh();
       setResults(undefined);
+      setScope("raw");
       showSettings(true);
     } catch (err) {
       setError(problem(err));
@@ -496,11 +553,16 @@ export function ImmichPanel({
               <button className="text-button" disabled={loading} onClick={() => void linkAlbums()}>
                 Link training albums
               </button>
+              {!canSearch && (
+                <button className="text-button" onClick={() => setScope("all")} disabled={loading}>
+                  All videos
+                </button>
+              )}
             </div>
           )}
           {albums && state.immich.address === state.immich.managed_address && <PhoneSetup />}
           {sync.items.length > 0 && (
-            <details open={sync.items.some((t) => t.job.status === "error")}>
+            <details open={sync.items.some((t) => stopped(t.job))}>
               <summary>Transfer history ({sync.items.length})</summary>
               <div className="transfer-list">
                 {sync.items.map((item) => (
@@ -509,11 +571,11 @@ export function ImmichPanel({
                       <b className="truncate" title={item.name}>
                         {item.name}
                       </b>
-                      {item.job.status === "error" ? (
+                      {canRetry(item.job) ? (
                         <button className="text-button" onClick={() => retry(item)}>
                           Retry
                         </button>
-                      ) : (
+                      ) : stopped(item.job) ? null : (
                         <small>
                           {item.job.status === "done" ? "Verified" : percent(item.job.progress)}
                         </small>
@@ -524,7 +586,7 @@ export function ImmichPanel({
                       {dateTime(item.updated)} · Attempt {item.attempts}
                     </small>
                     {item.job.status !== "done" && (
-                      <p className={item.job.status === "error" ? "error" : ""}>{item.job.message}</p>
+                      <p className={stopped(item.job) ? "error" : ""}>{stopReason(item.job)}</p>
                     )}
                     {item.direction === "import" && item.job.status === "done" && (
                       <VerifyOriginal asset={item.resource} />
@@ -554,11 +616,12 @@ export function ImmichPanel({
             <input
               type="search"
               aria-label="Video filename"
+              disabled={!canSearch}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filename"
             />
-            <button className="button" disabled={loading}>
+            <button className="button" disabled={!canSearch || loading}>
               <Search />
               Search
             </button>
@@ -586,32 +649,32 @@ export function ImmichPanel({
             />
           )}
           <div className="asset-grid">
-            {items?.map((item) => {
-              const transfer = sync.items.find(
-                (t) => t.direction === "import" && t.resource === item.id,
-              );
-              return (
-                <button
-                  className="asset"
-                  key={item.id}
-                  onClick={() => (transfer?.job.status === "error" ? retry(transfer) : choose(item.id))}
-                >
-                  <img src={"/api/immich/videos/" + item.id + "/thumbnail"} alt="" loading="lazy" />
-                  <b title={item.originalFileName}>{item.originalFileName}</b>
-                  <small>{dateTime(item.fileCreatedAt)}</small>
-                  {typeof item.duration === "number" && <small>{clock(item.duration / 1000)}</small>}
-                  <small>
-                    {transfer?.job.status === "done"
-                      ? "Open clip"
-                      : transfer?.job.status === "error"
-                        ? "Retry"
-                        : transfer
-                          ? "Importing"
-                          : "Import"}
-                  </small>
-                </button>
-              );
-            })}
+            {results &&
+              items?.map((item) => {
+                const transfer = sync.items.find(
+                  (t) =>
+                    t.direction === "import" && t.resource === item.id && t.album_id === results.albumId,
+                );
+                const imported = results.imported.includes(item.id) || completed.has(item.checksum);
+                return (
+                  <button
+                    className="asset"
+                    key={item.id}
+                    disabled={transfer?.job.status === "running" || transfer?.job.status === "queued"}
+                    onClick={() =>
+                      !imported && transfer && canRetry(transfer.job)
+                        ? retry(transfer)
+                        : choose(item.id, results.albumId)
+                    }
+                  >
+                    <img src={"/api/immich/videos/" + item.id + "/thumbnail"} alt="" loading="lazy" />
+                    <b title={item.originalFileName}>{item.originalFileName}</b>
+                    <small>{cameraTime(item)}</small>
+                    {typeof item.duration === "number" && <small>{clock(item.duration / 1000)}</small>}
+                    <small>{imported ? "Open clip" : importLabel(transfer)}</small>
+                  </button>
+                );
+              })}
           </div>
           {loading && <LoaderCircle className="spin" />}
           {results?.next && (

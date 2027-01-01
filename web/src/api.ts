@@ -1,4 +1,4 @@
-import type { Job, Stage } from "./types";
+import type { Job } from "./types";
 
 // Native media requests need the same tab's credentials, including after a worker restart.
 navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
@@ -68,11 +68,20 @@ export function upload<T>(path: string, file: File): Promise<T> {
   data.append("file", file);
   return receive<T>(path, { method: "POST", body: data });
 }
-export async function monitor(jobId: string, progress: (value: Stage) => void): Promise<string[]> {
+export function stopped(job: Job): boolean {
+  return job.status === "error" || job.status === "cancelled";
+}
+export function canRetry(job: Job): boolean {
+  return stopped(job) && job.retryable;
+}
+export function stopReason(job: Job): string {
+  if (job.status !== "cancelled" || job.message.startsWith("Cancelled")) return job.message;
+  return job.message ? "Cancelled · " + job.message : "Cancelled";
+}
+export async function monitor(jobId: string, progress: (value: Job) => void): Promise<Job> {
   for (;;) {
     const job = await read<Job>("/jobs/" + jobId);
-    if (job.status === "error") throw new Error(job.message);
-    if (job.status === "done") return job.results;
+    if (stopped(job) || job.status === "done") return job;
     progress(job);
     await new Promise<void>((resolve) => window.setTimeout(resolve, 600));
   }

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from datetime import datetime
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import NamedTuple
@@ -23,11 +24,21 @@ WIFI_FILE = (
 )
 
 
-class Album(BaseModel):
+class Item(BaseModel):
     id: UUID
+
+
+class Member(BaseModel):
+    user: Item
+    role: str
+
+
+class Album(Item):
     albumName: str
     shared: StrictBool
     assetCount: int
+    hasSharedLink: StrictBool
+    albumUsers: list[Member]
 
 
 class Albums(Record):
@@ -55,6 +66,7 @@ class AlbumItem(BaseModel):
     type: str
     originalFileName: str
     fileCreatedAt: str
+    localDateTime: datetime | None = None
     duration: str | int | None
     isOffline: bool
     isTrashed: bool
@@ -245,16 +257,45 @@ def disconnect(root: Path) -> Status:
 
 def list_albums(client: Session) -> list[Album]:
     data = request("GET", client.base + "/albums", client.headers, None)
-    return TypeAdapter(list[Album]).validate_json(data)
+    try:
+        return TypeAdapter(list[Album]).validate_json(data)
+    except ValidationError as exc:
+        raise PublicProblem(
+            "Cannot verify private album membership. Check Immich and retry."
+        ) from exc
 
 
 def personal_album(items: list[Album], name: str) -> Album | None:
     selected = [a for a in items if a.albumName == name]
     if len(selected) > 1:
         raise PublicProblem("Multiple training albums have the same name. Rename the extra albums.")
-    if selected and selected[0].shared:
+    if not selected:
+        return None
+    album = selected[0]
+    if (
+        album.shared
+        or album.hasSharedLink
+        or [member.role for member in album.albumUsers] != ["owner"]
+    ):
         raise PublicProblem("A training album is shared. Make both training albums private.")
-    return selected[0] if selected else None
+    if sum(item.id == album.id for item in items) != 1:
+        raise PublicProblem("Duplicate training album ID. Check your private albums and relink.")
+    return album
+
+
+def album_owner(items: list[Album], pins: Albums) -> UUID:
+    """Use the unfiltered album list. Asset membership alone does not reveal shared links."""
+    owners: set[UUID] = set()
+    for name, target in ((RAW_ALBUM, pins.raw), (EDITED_ALBUM, pins.edited)):
+        item = personal_album(items, name)
+        if not item or item.id != target:
+            raise PublicProblem(
+                f"{name} changed or is missing. Check your private albums and relink."
+            )
+        owners.add(item.albumUsers[0].user.id)
+    if pins.raw == pins.edited or len(owners) != 1:
+        raise PublicProblem("Link two distinct private training albums owned by the same account.")
+    return next(iter(owners))
 
 
 def create_album(client: Session, name: str) -> Album:
@@ -277,8 +318,9 @@ def bind_albums(root: Path) -> Albums:
         raise PublicProblem(
             f"Create distinct private {RAW_ALBUM} and {EDITED_ALBUM} albums in Immich first."
         )
-    search(client, "", None, raw.id)
     bound = Albums(raw=raw.id, edited=edited.id, address=client.base.removesuffix("/api"))
+    album_owner(albums, bound)
+    search(client, "", None, raw.id)
     temp = root / "immich-albums.tmp"
     temp.write_text(bound.model_dump_json(), encoding="utf-8")
     temp.replace(root / "immich-albums.json")
@@ -289,13 +331,7 @@ def checked_albums(root: Path, client: Session) -> Albums:
     selected = status(root).albums
     if not selected or selected.raw == selected.edited or selected.address + "/api" != client.base:
         raise PublicProblem("Link your private training albums in Immich settings.")
-    albums = list_albums(client)
-    for name, target in ((RAW_ALBUM, selected.raw), (EDITED_ALBUM, selected.edited)):
-        item = personal_album(albums, name)
-        if not item or item.id != target or sum(a.id == target for a in albums) != 1:
-            raise PublicProblem(
-                f"{name} changed, was shared or is missing. Check your private albums and relink."
-            )
+    album_owner(list_albums(client), selected)
     if status(root).albums != selected:
         raise PublicProblem(
             "The linked training albums changed during verification. Check Settings."

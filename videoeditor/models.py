@@ -7,6 +7,7 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    StrictBool,
     StringConstraints,
     ValidationInfo,
     field_validator,
@@ -42,6 +43,14 @@ type Genre = Literal[
 ]
 type Mode = Literal["social", "local"]
 type Aspect = Literal["source", "portrait"]
+
+
+class GymReceipt(Record):
+    """Identify standalone preview outputs even after they are renamed or copied."""
+
+    revision: str = Field(pattern=r"^[a-f0-9]{12}$")
+    digests: tuple[Sha256, ...]
+    recipe: str
 
 
 class Preferences(Record):
@@ -183,6 +192,13 @@ class Footage(Record):
     trim_basis: Literal["pose", "pose_and_motion"] = "pose"
     # Reports saved before frame-relative sound and VFR tail checks have no version.
     analysis_version: int = Field(default=1, ge=1)
+    preview_sha256: Sha256 | None = None
+
+
+def capture_day(fields: dict[str, object]) -> str | None:
+    """Derive a provisional day only when the saved session field is absent."""
+    captured = fields.get("captured_at")
+    return captured[:10] if isinstance(captured, str) and captured else None
 
 
 class Clip(Record):
@@ -190,6 +206,28 @@ class Clip(Record):
     name: Name
     created: str
     analysis: Footage
+    captured_at: str | None = None
+    session: Name | None = Field(default_factory=capture_day)
+    source: Literal["browser", "inbox", "immich", "legacy"] = "legacy"
+
+
+class SessionAssignment(Record):
+    session: Name | None
+
+
+class VideoInbox(Record):
+    folder: Name | None
+    automatic: StrictBool
+
+
+class SystemSettings(Record):
+    """Full PUT payload. Concurrency is a worker limit and reserve_gb is in GiB."""
+
+    concurrency: int = Field(strict=True, ge=1, le=4)
+    encoder: Literal["auto", "cpu", "nvenc", "qsv", "amf"]
+    resolution: Literal["1080p", "4k"]
+    background: StrictBool
+    reserve_gb: int = Field(strict=True, ge=0, le=1024)
 
 
 class CutSettings(Record):
@@ -282,7 +320,11 @@ class Edit(Record):
 
 class Job(Record):
     id: Key
-    status: Literal["queued", "running", "done", "error"]
+    status: Literal["queued", "running", "done", "error", "cancelled"]
+    kind: Literal["browser", "inbox", "import", "return", "render", "music", "legacy"] = "legacy"
+    retryable: bool = False
+    cancelable: bool = False
+    attempt: int = Field(default=1, ge=1)
     progress: Level
     message: str
     results: tuple[str, ...] = ()

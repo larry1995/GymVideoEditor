@@ -72,4 +72,6 @@ if __name__ == "__main__":
     fixtures = Path(".checks") / "browser"
     fixtures.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=fixtures) as scratch:
-        serve_fixture(Path(scratch).resolve())
+        root = Path(scratch).resolve() / "studio"
+        root.mkdir()
+        serve_fixture(root)

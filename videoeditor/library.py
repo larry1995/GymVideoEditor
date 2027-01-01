@@ -20,11 +20,12 @@ from .media import (
     probe,
     processing_upload,
     publish_upload,
+    verify_original,
     video_stream,
 )
 from .models import AudioAnalysis, Missing, MusicSource, PublicProblem, Song, Track
 from .rhythm import analyze_audio
-from .storage import check_extension, database, now, song_key, verified_music_file
+from .storage import check_extension, database, now, song_key
 
 
 class ImportResult(NamedTuple):
@@ -77,10 +78,10 @@ def existing(root: Path, digest: str, signature: bytes) -> str | None:
         ).fetchall()
     for row in rows:
         path = root / row["path"]
-        if row["digest"] == digest:
-            if verified_music_file(path, digest):
-                return str(row["song_id"])
-        elif path.is_file() and same_recording(row["fingerprint"], signature):
+        if path.exists() and (
+            row["digest"] == digest or same_recording(row["fingerprint"], signature)
+        ):
+            verify_original(path, row["digest"])
             return str(row["song_id"])
     return None
 
@@ -101,21 +102,16 @@ def retain_lossless(root: Path, key: str, upload: InputFile) -> None:
             raise PublicProblem("The existing recording changed. Import the lossless file again.")
         if row["preferred"]:
             preferred = shared.below(root / "audio", row["preferred"])
-            if verified_music_file(preferred, preferred.stem):
+            if preferred.exists():
+                verify_original(preferred, preferred.stem)
                 return
         primary = root / row["path"]
+        verify_original(primary, row["digest"])
         stream = audio_stream(probe(primary))
         if not stream or lossless(stream.codec_name):
             return
-        if not verified_music_file(primary, row["digest"]):
-            raise PublicProblem("Restore the original track before adding another encoding.")
         path = root / "audio" / (upload.digest + check_extension(upload.name, "audio"))
-        if path.exists() and not verified_music_file(path, upload.digest):
-            raise PublicProblem(
-                "The stored lossless copy has been modified. Check the audio folder."
-            )
-        if not path.exists():
-            publish_upload(upload, path)
+        publish_upload(upload, path)
         db.execute(
             """INSERT INTO music_publications(digest,preferred,state,updated)
                VALUES(?,?,'pending',?) ON CONFLICT(digest) DO UPDATE SET

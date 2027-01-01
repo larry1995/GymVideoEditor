@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 import re
+import sqlite3
 import stat
 from bisect import bisect_left
 from collections.abc import Iterator
@@ -21,12 +22,14 @@ from .media import (
     CAMERA_AVC,
     FFMPEG,
     LOCAL,
+    InputFile,
     audio_stream,
     camera_input,
     camera_seconds,
     checked_media,
     open_readonly,
     probe,
+    publish_upload,
     room_filter,
     run,
     staging_directory,
@@ -37,12 +40,18 @@ from .models import (
     AudioAnalysis,
     Choice,
     Clip,
+    Credit,
     Cut,
     Edit,
+    Key,
     Mode,
+    MusicSource,
+    Name,
     Platform,
     PublicProblem,
+    Record,
     RenderRequest,
+    Seconds,
     Sync,
     Track,
 )
@@ -148,19 +157,45 @@ def verified_export(root: Path, filename: str, digest: str | None) -> Iterator[B
 
 
 def publish_render(root: Path, temp: Path, filename: str) -> Rendered:
-    """Hash the verified renderer output before exposing its final name."""
+    """Persist the verified bytes and both names before a no-replace promotion."""
     folder = root.resolve() / "incoming"
     if temp != render_path(folder, temp.name):
         raise PublicProblem("Expected a local staged render. Render this cut again.")
-    with open(str(temp), "rb", opener=open_readonly) as source:
+    path = export_path(root, filename)
+    if path.exists():
+        raise PublicProblem("An export already occupies this name. Move it aside before retrying.")
+    with checked_media(temp) as source:
         info = os.fstat(source.fileno())
         digest = hashlib.file_digest(source, "sha256").hexdigest()
-    with staging_directory(root.resolve() / "exports") as destination:
-        path = render_path(destination, filename)
-        if not os.path.samestat(info, render_path(folder, temp.name).lstat()):
-            raise PublicProblem("Staged render was exchanged. Render this cut again.")
-        temp.replace(path)
+    with database(root) as db:
+        db.execute(
+            "INSERT INTO render_publications VALUES(?,?,?) ON CONFLICT(filename) "
+            "DO UPDATE SET staged=excluded.staged,digest=excluded.digest",
+            (filename, temp.name, digest),
+        )
+        db.execute("INSERT OR IGNORE INTO video_outputs VALUES(?)", (digest,))
+    publish_upload(InputFile(digest, temp.name, temp, info), path)
     return Rendered(path, digest)
+
+
+def resume_render(root: Path, filename: str) -> Rendered | None:
+    """Recover the same staged or published file, never a name without a digest."""
+    with database(root) as db:
+        row = db.execute(
+            "SELECT staged,digest FROM render_publications WHERE filename=?", (filename,)
+        ).fetchone()
+    if row is None:
+        return None
+    path = export_path(root, filename)
+    digest = row["digest"]
+    if not path.exists():
+        with staging_directory(root.resolve() / "incoming") as folder:
+            temp = render_path(folder, row["staged"])
+            if not temp.exists():
+                return None
+            publish_upload(InputFile(digest, temp.name, temp, temp.lstat()), path)
+    with verified_export(root, filename, digest):
+        return Rendered(path, digest)
 
 
 def timestamp(value: float) -> str:
@@ -281,7 +316,40 @@ def synchronize(
     return Sync(start=start, accent=accent, method=method, instructions=instructions)
 
 
-def prepare(root: Path, request: RenderRequest, cut: Cut) -> list[Version]:
+class RenderCredit(Record):
+    """Only the catalog fields that can change a published mix or its attribution."""
+
+    id: Key
+    title: Name
+    artist: Name | None
+    duration: Seconds | None
+    origin: MusicSource | None
+    sources: tuple[Credit, ...]
+
+
+class QueuedRender(RenderRequest):
+    # Jobs written before attribution snapshots have only the original request.
+    credits: tuple[RenderCredit, ...] = ()
+
+
+def freeze_render(root: Path, request: RenderRequest) -> QueuedRender:
+    """Capture the selected credits and omitted cues. An explicit null means automatic timing."""
+    choices = list(request.choices)
+    credits: list[RenderCredit] = []
+    tracks = catalog(root) if any(item.track_id for item in choices) else []
+    for index, item in enumerate(request.choices):
+        if item.track_id is None:
+            continue
+        track = track_by_id(tracks, item.track_id)
+        credits.append(RenderCredit.model_validate(track, from_attributes=True))
+        if "cue" not in item.model_fields_set:
+            choices[index] = item.model_copy(update={"cue": track.cue})
+    return QueuedRender(
+        **request.model_dump(exclude={"choices"}), choices=tuple(choices), credits=tuple(credits)
+    )
+
+
+def prepare(root: Path, request: QueuedRender, cut: Cut) -> list[Version]:
     if request.mode == "local" and not request.permission:
         raise PublicProblem("Confirm that you have permission to use the selected audio.")
     if len({c.track_id for c in request.choices}) != len(request.choices):
@@ -310,6 +378,12 @@ def prepare(root: Path, request: RenderRequest, cut: Cut) -> list[Version]:
         if track.blocked:
             raise PublicProblem("This track is blocked. Restore it in preferences before using it.")
         path, audio = get_audio(root, track.id) if track.local else (None, None)
+        # Check permissions, blocks and the actual recording live. Only the credit is historical.
+        if request.credits:
+            credit = next((entry for entry in request.credits if entry.id == track.id), None)
+            if credit is None:
+                raise PublicProblem("The queued song credit is missing. Create a new render.")
+            track = track.model_copy(update=dict(credit))
         sync = synchronize(cut, track, audio, choice, request.mode, request.platform)
         versions.append(Version(track, path, sync))
     return versions
@@ -354,6 +428,9 @@ def picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect) -> Pat
 
 def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect) -> Rendered:
     result = export_path(root, picture_path(root, clip.id, cut, aspect).name)
+    restored = resume_render(root, result.name)
+    if restored:
+        return restored
     if result.exists():
         with database(root) as db:
             rows = db.execute(
@@ -367,7 +444,7 @@ def render_picture(root: Path, path: Path, clip: Clip, cut: Cut, aspect: Aspect)
                 ):
                     with verified_export(root, result.name, prior.original_sha256):
                         return Rendered(result, prior.original_sha256)
-        # A render interrupted before the database commit has no trusted cache entry.
+        raise PublicProblem("Unverified picture at this location. Move it aside before retrying.")
     info = probe(path)
     video = video_stream(info)
     if video is None:
@@ -524,7 +601,25 @@ def render_source(root: Path, clip_id: str, progress: Progress) -> tuple[Path, C
     return path, updated
 
 
+def insert_batch(db: sqlite3.Connection, results: list[Edit]) -> list[str]:
+    db.executemany(
+        "INSERT INTO edits VALUES(?,?,?,?,?)",
+        [(e.id, e.clip_id, e.track_id, e.model_dump_json(), e.created) for e in results],
+    )
+    return [e.id for e in results]
+
+
 def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Progress) -> list[str]:
+    """Direct, unqueued rendering for local callers."""
+    results = prepared_batch(root, uuid4().hex, clip_id, freeze_render(root, request), progress)
+    with database(root) as db:
+        return insert_batch(db, results)
+
+
+def prepared_batch(
+    root: Path, job_id: str, clip_id: str, request: QueuedRender, progress: Progress
+) -> list[Edit]:
+    """Keep verified parts private until their owner commits all edit IDs."""
     path, clip = render_source(root, clip_id, progress)
     cut = plan_cut(clip.analysis, request.settings)
     progress(0.04, "Choosing song offsets")
@@ -532,56 +627,53 @@ def render_batch(root: Path, clip_id: str, request: RenderRequest, progress: Pro
     progress(0.12, "Rendering the protected cut")
     clean = render_picture(root, path, clip, cut, request.aspect)
     results: list[Edit] = []
-    temporary: list[Path] = []
-    try:
-        for index, version in enumerate(versions):
-            progress(
-                0.6 + index * 0.38 / len(versions),
-                f"Preparing version {index + 1} of {len(versions)}",
-            )
-            edit_id = uuid4().hex
-            track = version.track
-            output = clean
-            if request.mode == "local":
-                if not version.music:
-                    raise PublicProblem("Cannot mix a recording without local audio.")
-                with staging_file(root, f"{edit_id}.mp4") as temp:
+    recipe = request.model_dump_json(exclude={"credits"})
+    for index, version in enumerate(versions):
+        progress(
+            0.6 + index * 0.38 / len(versions),
+            f"Preparing version {index + 1} of {len(versions)}",
+        )
+        # The durable job and exact picture, timing and mix recipe identify this version.
+        key = f"{job_id}:{index}:{clean.sha256}:{version.sync.model_dump_json()}:{recipe}"
+        edit_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+        track = version.track
+        output = clean
+        if request.mode == "local":
+            if not version.music:
+                raise PublicProblem("Cannot mix a recording without local audio.")
+            filename = f"{edit_id}.mp4"
+            restored = resume_render(root, filename)
+            if restored:
+                output = restored
+            else:
+                with staging_file(root, f"{uuid4().hex}.mp4") as temp:
                     with verified_export(root, clean.path.name, clean.sha256):
                         mix(clean.path, version.music, temp, cut, version.sync.start, clip, request)
-                    output = publish_render(root, temp, temp.name)
-                temporary.append(output.path)
-            source_url = next((c.url for c in track.sources if c.url), None) if track else None
-            if track and track.origin and request.mode == "local":
-                source_url = track.origin.url
-            results.append(
-                Edit(
-                    id=edit_id,
-                    clip_id=clip_id,
-                    track_id=track.id if track else None,
-                    title=track.title if track else None,
-                    artist=track.artist if track else None,
-                    source_url=source_url,
-                    mode=request.mode,
-                    platform=request.platform,
-                    aspect=request.aspect,
-                    cut=cut,
-                    sync=version.sync,
-                    created=now(),
-                    filename=output.path.name,
-                    sha256=output.sha256,
-                    original_sha256=clean.sha256,
-                    settings=request.settings,
-                    duck=request.mode == "local" and request.duck and clip.analysis.has_audio,
-                    music_volume=request.music_volume if request.mode == "local" else 0,
-                )
+                    output = publish_render(root, temp, filename)
+        source_url = next((c.url for c in track.sources if c.url), None) if track else None
+        if track and track.origin and request.mode == "local":
+            source_url = track.origin.url
+        results.append(
+            Edit(
+                id=edit_id,
+                clip_id=clip_id,
+                track_id=track.id if track else None,
+                title=track.title if track else None,
+                artist=track.artist if track else None,
+                source_url=source_url,
+                mode=request.mode,
+                platform=request.platform,
+                aspect=request.aspect,
+                cut=cut,
+                sync=version.sync,
+                created=now(),
+                filename=output.path.name,
+                sha256=output.sha256,
+                original_sha256=clean.sha256,
+                settings=request.settings,
+                duck=request.mode == "local" and request.duck and clip.analysis.has_audio,
+                music_volume=request.music_volume if request.mode == "local" else 0,
             )
-        with database(root) as db:
-            db.executemany(
-                "INSERT INTO edits VALUES(?,?,?,?,?)",
-                [(e.id, clip_id, e.track_id, e.model_dump_json(), e.created) for e in results],
-            )
-        temporary.clear()
-    finally:
-        for incomplete in temporary:
-            export_path(root, incomplete.name).unlink(missing_ok=True)
-    return [r.id for r in results]
+        )
+    progress(1, "Saving completed renders")
+    return results

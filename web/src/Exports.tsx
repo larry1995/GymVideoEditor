@@ -10,7 +10,7 @@ import {
   Repeat2,
   Volume2,
 } from "lucide-react";
-import { clock, dateTime } from "./api";
+import { canRetry, clock, dateTime, percent, stopped, stopReason } from "./api";
 import { ClearState, External } from "./common";
 import type { Dashboard, Edit } from "./types";
 
@@ -128,22 +128,22 @@ export function Exports({
                     <Check />
                     Saved in Gym_Edited
                   </External>
-                ) : (
+                ) : sent && stopped(sent) && !canRetry(sent) ? null : (
                   <button
                     className="button"
-                    disabled={!!sent && sent.status !== "error"}
-                    onClick={() => deliver(current.id, sent?.status === "error" ? sent.id : null)}
+                    disabled={!!sent && !canRetry(sent)}
+                    onClick={() => deliver(current.id, sent?.id ?? null)}
                   >
                     <CloudUpload />
-                    {sent?.status === "error"
+                    {sent && canRetry(sent)
                       ? "Retry sending to Gym_Edited"
                       : sent
-                        ? "Sending to Immich…"
+                        ? "Sending to Immich · " + percent(sent.progress)
                         : "Send to Gym_Edited"}
                   </button>
                 )}
               </div>
-              {sent?.status === "error" && <p className="error">{sent.message}</p>}
+              {sent && stopped(sent) && <p className="error">{stopReason(sent)}</p>}
               <div className="detail-block stack">
                 <div className="row between">
                   <h3>{current.mode === "social" ? "Sync guide" : "Mix details"}</h3>

@@ -226,6 +226,8 @@ export interface Verification {
 }
 export interface Transfer {
   direction: "import" | "return";
+  checksum: string | null;
+  album_id: string;
   resource: string;
   name: string;
   job: Job;
@@ -239,11 +241,13 @@ export interface TransferSummary {
   error: string | null;
   items: Transfer[];
 }
-export interface Job {
+export interface Job extends Stage {
   id: string;
-  status: "queued" | "running" | "done" | "error";
-  progress: number;
-  message: string;
+  kind: "browser" | "inbox" | "import" | "return" | "render" | "music" | "legacy";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  retryable: boolean;
+  cancelable: boolean;
+  attempt: number;
   results: string[];
 }
 export interface Stage {
@@ -254,11 +258,14 @@ export type JobKind = "clip" | "export" | "ace" | "return" | "download" | "sound
 export interface Videos {
   items: {
     id: string;
+    checksum: string;
     originalFileName: string;
     fileCreatedAt: string;
+    localDateTime: string | null;
     duration: string | number | null;
   }[];
   next: string | null;
+  imported: string[];
 }
 
 export type Modal =

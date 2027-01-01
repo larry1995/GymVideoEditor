@@ -19,6 +19,7 @@ from pydantic import UUID4, StringConstraints
 from starlette.types import Receive, Scope, Send
 
 from .editing import export_path, verified_export
+from .footage import checked_preview, preview_path
 from .media import checked_media, encode_preview
 from .models import Missing, PublicProblem, Record
 from .storage import audio_digest, database, get_audio, get_clip, get_edit
@@ -61,7 +62,7 @@ def recording(root: Path, source: str) -> Recording:
         return Recording(export_path(root, edit.filename), edit.clip_id, edit.sha256)
     if kind == "clips":
         _, clip = get_clip(root, key)
-        return Recording(root / "previews" / f"{clip.id}.mp4", clip.id, None)
+        return Recording(preview_path(root, clip), clip.id, clip.analysis.preview_sha256)
     with database(root) as db:
         row = db.execute(
             """SELECT m.digest, json_extract(p.publication, '$.sha256') AS rendition
@@ -176,7 +177,13 @@ class PreviewHandles:
             if Path(str(file.name)) != media.path:
                 raise HTTPException(409, "Recording changed. Reopen the preview.")
             return file
-        return files.enter_context(checked_file(self.root, media.path))
+        _, clip = get_clip(self.root, media.identity)
+        if (preview_path(self.root, clip), clip.analysis.preview_sha256) != (
+            media.path,
+            media.digest,
+        ):
+            raise HTTPException(409, "Recording changed. Reopen the preview.")
+        return files.enter_context(checked_preview(self.root, clip))
 
     def renew(self, request: Request, item: Playback) -> bool:
         host = request.headers["host"]

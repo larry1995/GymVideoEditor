@@ -25,6 +25,7 @@ from . import studio_client
 from .test_workflow import completed
 
 
+@pytest.mark.live_immich
 @pytest.mark.skipif(
     not os.getenv("VIDEOEDITOR_TEST_ASSET_ID"), reason="Needs an explicit Immich test clip"
 )

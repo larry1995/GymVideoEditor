@@ -22,10 +22,12 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from . import gym_preview, immich, network
 from .immich_media import download, fingerprints
-from .models import Problem, Record
+from .media import InputFile, discard_upload, publish_upload
+from .models import GymReceipt, Problem, Record
 from .storage import database, editor_root, now, prepare_storage
 
 type Stage = Literal["idle", "settling", "running", "done", "failed", "interrupted"]
+Receipt = GymReceipt
 
 
 class AlbumChanged(Problem):
@@ -48,12 +50,6 @@ class State(Record):
     completed: int = 0
     previews: int = 0
     owner: int | None = None
-
-
-class Receipt(Record):
-    revision: str = Field(pattern=r"^[a-f0-9]{12}$")
-    digests: tuple[str, ...]
-    recipe: str
 
 
 def directory(root: Path, *parts: str) -> Path:
@@ -242,6 +238,7 @@ def retrieve(
             copy = download(spool, api, original, lambda value, message: None)
             if copy.path.resolve() != copy.path or copy.path.parent != spool / "video":
                 raise Problem("Unsafe transfer spool.")
+            staged = InputFile(copy.digest, copy.path.name, copy.path, copy.path.lstat())
             entry = Input(id=item.id, checksum=item.checksum, name=copy.path.name)
             directory(root, "video")
             dest = original_path(root, entry)
@@ -249,11 +246,10 @@ def retrieve(
                 entry = entry.model_copy(update={"recovery": uuid4().hex})
                 dest = original_path(root, entry)
                 directory(root, "gym-worker", "recovered", str(entry.recovery))
-            if not dest.exists():
-                dest.hardlink_to(copy.path)
+            publish_upload(staged, dest)
             if not intact(root, entry):
                 raise Problem("Verified copy conflicts with the editor library.")
-            copy.path.unlink()
+            discard_upload(staged)
             records.append(entry)
     if tuple(records) != cached:
         save(file, TypeAdapter(list[Input]).dump_json(records).decode())

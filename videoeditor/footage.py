@@ -1,6 +1,10 @@
 """Estimate repetitions from pose cycles. Keep uncertain footage intact until reviewed."""
 
+import hashlib
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 
 import numpy as np
@@ -14,15 +18,16 @@ from .media import (
     audio_stream,
     camera_input,
     camera_seconds,
+    checked_media,
     decode_room,
-    encode_preview,
     probe,
     room_filter,
+    staged_preview,
     video_stream,
 )
-from .models import Clip, Cut, CutSettings, Exercise, Footage, PublicProblem, Rep
+from .models import Clip, Cut, CutSettings, Exercise, Footage, Missing, PublicProblem, Rep
 from .pose import FPS, Progress, Sample, sample_clip
-from .storage import now
+from .storage import database, now, remember_legacy_preview, remember_preview
 
 MIN_CYCLE_SAMPLES = 4
 MOTION_FLOOR = 0.004
@@ -37,9 +42,34 @@ def checked_version(clip: Clip) -> int:
 
 
 def current_analysis(clip: Clip) -> bool:
-    if clip.analysis.analysis_version > ANALYSIS_VERSION:
-        raise PublicProblem("Update VideoEditor before processing this newer analysis.")
-    return clip.analysis.analysis_version == ANALYSIS_VERSION
+    return checked_version(clip) == ANALYSIS_VERSION and clip.analysis.preview_sha256 is not None
+
+
+def preview_name(key: str, version: int) -> str:
+    """Never replace an earlier player's open Windows file when upgrading analysis."""
+    return f"{key}.v{version}.mp4"
+
+
+def preview_path(root: Path, clip: Clip) -> Path:
+    version = checked_version(clip)
+    if clip.analysis.preview_sha256 is None:
+        if version == ANALYSIS_VERSION:
+            raise PublicProblem("Preview integrity is missing. Reimport the verified original.")
+        return root / "previews" / f"{clip.id}.mp4"
+    return root / "previews" / preview_name(clip.id, version)
+
+
+@contextmanager
+def checked_preview(root: Path, clip: Clip) -> Iterator[BufferedReader]:
+    path = preview_path(root, clip)
+    if not path.exists():
+        raise Missing("Preview missing. Reimport the recording.")
+    with checked_media(path) as source:
+        if clip.analysis.preview_sha256:
+            if hashlib.file_digest(source, "sha256").hexdigest() != clip.analysis.preview_sha256:
+                raise PublicProblem("Preview changed. Rebuild it from the verified original.")
+            source.seek(0)
+        yield source
 
 
 def tracking_gap(samples: list[Sample]) -> bool:
@@ -281,9 +311,9 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
     impacts = gym_impacts(decode_room(path, info, duration)) if has_audio else ()
     report = describe(samples, duration, width, height, impacts, has_audio)
     progress(0.86, "Preparing a browser preview")
-    encode_preview(
+    staged = staged_preview(
         root,
-        f"{key}.mp4",
+        preview_name(key, ANALYSIS_VERSION),
         [
             *camera_input(path, info, 0),
             "-map",
@@ -310,8 +340,15 @@ def analyze_clip(root: Path, path: Path, key: str, name: str, progress: Progress
         ],
         max(120, duration * 3),
     )
-    clip = Clip(id=key, name=name, analysis=report, created=now())
-    return clip
+    with staged as proxy, database(root) as db:
+        remember_legacy_preview(db, root, key)
+        digest = remember_preview(db, proxy)
+    return Clip(
+        id=key,
+        name=name,
+        analysis=report.model_copy(update={"preview_sha256": digest}),
+        created=now(),
+    )
 
 
 def plan_cut(video: Footage, settings: CutSettings) -> Cut:

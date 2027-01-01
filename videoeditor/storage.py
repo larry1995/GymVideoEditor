@@ -1,6 +1,7 @@
 """Each read or transaction owns its connection. Media and the database share one data root."""
 
 import hashlib
+import logging
 import os
 import sqlite3
 import stat
@@ -10,19 +11,25 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
+from shutil import disk_usage
 from typing import Literal
 
-from . import shared
+from filelock import FileLock, Timeout
+from pydantic import ValidationError
+
+from . import media, shared
 from .models import (
     AudioAnalysis,
     Clip,
     Edit,
+    GymReceipt,
     Job,
     Missing,
     Preferences,
     Problem,
     PublicProblem,
     Song,
+    SystemSettings,
 )
 
 SCHEMA = """
@@ -88,6 +95,36 @@ CREATE TABLE IF NOT EXISTS suggestions (
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, record TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS media_work (
+    job_id TEXT PRIMARY KEY, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_inputs (
+    file TEXT PRIMARY KEY, revision TEXT NOT NULL, observed REAL NOT NULL,
+    job_id TEXT, excluded INTEGER NOT NULL DEFAULT 0, verified TEXT
+);
+CREATE TABLE IF NOT EXISTS video_settings (
+    id INTEGER PRIMARY KEY CHECK (id=1), value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_content (
+    checksum TEXT PRIMARY KEY, digest TEXT UNIQUE, job_id TEXT UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS render_publications (
+    filename TEXT PRIMARY KEY, staged TEXT NOT NULL, digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_outputs (
+    digest TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS pending_previews (
+    clip_id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS excluded_assets (
+    server TEXT NOT NULL, asset_id TEXT NOT NULL, checksum TEXT NOT NULL,
+    PRIMARY KEY(server,asset_id,checksum)
+);
+CREATE INDEX IF NOT EXISTS excluded_checksum ON excluded_assets(checksum);
+CREATE TABLE IF NOT EXISTS partial_downloads (
+    name TEXT PRIMARY KEY, identity TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS immich_transfers (
     job_id TEXT PRIMARY KEY,
@@ -159,15 +196,177 @@ def prepare_storage(root: Path) -> None:
         )
 
 
+def remember_preview(db: sqlite3.Connection, path: Path) -> str:
+    """Reserve a preview's bytes before publication, independently of the clip transaction."""
+    with media.checked_media(path) as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    db.execute("INSERT OR IGNORE INTO video_outputs VALUES(?)", (digest,))
+    return digest
+
+
+def remember_legacy_preview(db: sqlite3.Connection, root: Path, key: str) -> None:
+    path = shared.below(root / "previews", f"{key}.mp4")
+    if path.is_file():
+        remember_preview(db, path)
+        db.execute("DELETE FROM pending_previews WHERE clip_id=?", (key,))
+
+
+def index_pending_previews(db: sqlite3.Connection, root: Path) -> None:
+    """Only retry previews that could not be fingerprinted at startup."""
+    for legacy in db.execute("SELECT clip_id FROM pending_previews").fetchall():
+        try:
+            remember_legacy_preview(db, root, legacy["clip_id"])
+        except (OSError, Problem) as exc:
+            logging.getLogger(__name__).warning(
+                "legacy_preview_unavailable", extra={"reason": type(exc).__name__}
+            )
+
+
+def fill_capture(db: sqlite3.Connection, digest: str | None) -> None:
+    """Fill missing camera fields from a verified copy. A stored null is an explicit ungrouping."""
+    db.execute(
+        """WITH originals AS (
+             SELECT digest,path,json_extract(metadata,'$.fileCreatedAt') AS captured,
+                    json_extract(metadata,'$.localDateTime') AS local_time,
+                    row_number() OVER (PARTITION BY digest ORDER BY updated DESC,asset_id) AS priority
+             FROM immich_originals WHERE (:digest IS NULL OR digest=:digest)
+               AND json_valid(metadata)
+               AND json_type(metadata,'$.fileCreatedAt')='text'
+               AND julianday(json_extract(metadata,'$.fileCreatedAt')) IS NOT NULL
+           )
+           UPDATE clips SET report=json_set(report,
+             '$.source',CASE WHEN COALESCE(json_extract(report,'$.source'),'legacy')='legacy'
+               THEN 'immich' ELSE json_extract(report,'$.source') END,
+             '$.captured_at',COALESCE(json_extract(report,'$.captured_at'),captured),
+             '$.session',CASE WHEN json_type(report,'$.session') IS NULL
+              THEN substr(CASE WHEN julianday(local_time) IS NOT NULL THEN local_time ELSE captured END,1,10)
+              ELSE json_extract(report,'$.session') END)
+           FROM originals WHERE priority=1 AND digest=clips.id
+             AND replace(originals.path,char(92),'/')=replace(clips.path,char(92),'/')
+             AND (COALESCE(json_extract(report,'$.source'),'legacy')='legacy'
+               OR json_extract(report,'$.captured_at') IS NULL OR json_type(report,'$.session') IS NULL)""",
+        {"digest": digest},
+    )
+
+
 def initialize(root: Path) -> None:
     prepare_storage(root)
     with database(root) as db:
         db.execute(
+            """INSERT OR IGNORE INTO pending_previews SELECT id FROM clips
+               WHERE json_extract(report,'$.analysis.preview_sha256') IS NULL"""
+        )
+        index_pending_previews(db, root)
+        db.execute(
+            """INSERT OR IGNORE INTO video_outputs SELECT json_extract(report,'$.analysis.preview_sha256')
+               FROM clips WHERE json_extract(report,'$.analysis.preview_sha256') IS NOT NULL"""
+        )
+        fill_capture(db, None)
+        db.execute(
+            """UPDATE jobs SET record=json_set(record,'$.kind',direction,'$.attempt',attempts,
+                 '$.retryable',json(CASE WHEN json_extract(record,'$.status')='error' THEN 'true' ELSE 'false' END))
+               FROM immich_transfers WHERE job_id=jobs.id
+                 AND COALESCE(json_extract(record,'$.kind'),'legacy')='legacy'"""
+        )
+        db.execute(
+            """INSERT OR IGNORE INTO excluded_assets
+               SELECT t.server,r.value,COALESCE(o.checksum,'') FROM immich_transfers t
+               JOIN jobs j ON j.id=t.job_id JOIN json_each(j.record,'$.results') r
+               LEFT JOIN immich_originals o ON o.server=t.server AND o.asset_id=r.value
+               WHERE t.direction='return'"""
+        )
+        db.execute(
+            """INSERT OR IGNORE INTO video_content
+               SELECT o.checksum,o.digest,t.job_id FROM immich_transfers t
+               JOIN immich_originals o ON o.server=t.server AND t.resource=o.asset_id
+               WHERE t.direction='import' ORDER BY t.created"""
+        )
+        db.execute(
             """UPDATE jobs SET record=json_set(record, '$.status', 'error',
                '$.message', 'Interrupted by a restart. Please retry.')
                WHERE json_extract(record,'$.status') IN ('queued','running')
-               AND id NOT IN (SELECT job_id FROM immich_transfers)"""
+               AND id NOT IN (SELECT job_id FROM immich_transfers)
+               AND id NOT IN (SELECT job_id FROM media_work)"""
         )
+
+
+def system_settings(root: Path) -> SystemSettings:
+    path = root / "system-settings.json"
+    if not path.exists():
+        return SystemSettings(
+            concurrency=1, encoder="auto", resolution="1080p", background=True, reserve_gb=5
+        )
+    return SystemSettings.model_validate_json(path.read_bytes())
+
+
+def require_space(root: Path, size: int) -> None:
+    if disk_usage(root).free < size + (system_settings(root).reserve_gb << 30):
+        raise PublicProblem(
+            "Insufficient space. Free storage or adjust the disk reserve and retry."
+        )
+
+
+@contextmanager
+def reserve_video_space(root: Path, size: int) -> Iterator[None]:
+    """Serialize original staging from the free-space check until the final write is flushed."""
+    with media.staging_directory(root) as folder:
+        lock = folder / "video-staging.lock"
+        try:
+            info = lock.lstat()
+        except FileNotFoundError:
+            info = None
+        if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise PublicProblem("Check the video staging lock. It must be a separate regular file.")
+        try:
+            with FileLock(lock, timeout=90, preserve_lock_file=True):
+                require_space(root, size)
+                yield
+        except Timeout as exc:
+            raise PublicProblem("Another video is still copying. Wait for it and retry.") from exc
+
+
+class EditorOutput(PublicProblem):
+    """A renamed export or a previous return is never new training footage."""
+
+
+@contextmanager
+def source_transaction(root: Path, checksum: str, digest: str) -> Iterator[sqlite3.Connection]:
+    """Keep newly recovered output identities even if admission of this input rolls back."""
+    with database(root) as db:
+        with db:
+            index_pending_previews(db, root)
+        db.execute("BEGIN IMMEDIATE")
+        check_source(root, db, checksum, digest)
+        yield db
+
+
+def check_source(root: Path, db: sqlite3.Connection, checksum: str, digest: str) -> None:
+    # Read-only preflights run before decoding or downloading, outside source_transaction.
+    if not db.in_transaction:
+        with db:
+            index_pending_previews(db, root)
+    returned = db.execute(
+        """SELECT 1 FROM excluded_assets WHERE checksum=? UNION ALL
+           SELECT 1 FROM video_outputs WHERE digest=? UNION ALL
+           SELECT 1 FROM clips WHERE json_extract(report,'$.analysis.preview_sha256')=? UNION ALL
+           SELECT 1 FROM edits WHERE json_extract(record,'$.sha256')=?
+           OR json_extract(record,'$.original_sha256')=? LIMIT 1""",
+        (checksum, digest, digest, digest, digest),
+    ).fetchone()
+    if returned:
+        raise EditorOutput("An editor output cannot be imported as training footage.")
+    # The standalone renderer publishes receipts without opening the studio database.
+    for pattern in ("gym-worker/*/receipt.json", "exports/Gym/*/*/verified.json"):
+        for receipt in root.glob(pattern):
+            with media.checked_media(receipt) as source:
+                try:
+                    outputs = GymReceipt.model_validate_json(source.read())
+                except ValidationError as exc:
+                    raise PublicProblem(
+                        "Invalid gym preview receipt. Check the gym exports."
+                    ) from exc
+            if digest in outputs.digests:
+                raise EditorOutput("A gym preview cannot be imported as training footage.")
 
 
 def preferences(root: Path) -> Preferences:
@@ -254,10 +453,37 @@ def get_audio(root: Path, song_id: str) -> tuple[Path, AudioAnalysis]:
 
 def save_clip(root: Path, clip: Clip, path: Path) -> None:
     with database(root) as db:
-        db.execute(
-            "INSERT OR REPLACE INTO clips VALUES(?,?,?)",
-            (clip.id, str(path.relative_to(root)), clip.model_dump_json()),
-        )
+        write_clip(db, root, clip, path)
+
+
+def write_clip(db: sqlite3.Connection, root: Path, clip: Clip, path: Path) -> None:
+    """Keep prior proxy identities excluded when refreshing the camera analysis."""
+    # An inferred UTC day stays provisional until verified camera time or a manual choice arrives.
+    report = clip.model_dump_json(
+        exclude=set() if "session" in clip.model_fields_set else {"session"}
+    )
+    db.execute(
+        """INSERT INTO clips VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET
+           path=excluded.path, report=json_set(CASE WHEN json_type(clips.report,'$.session') IS NULL
+           THEN excluded.report ELSE json_set(excluded.report,'$.session',
+           json_extract(clips.report,'$.session')) END,
+           '$.captured_at',COALESCE(json_extract(clips.report,'$.captured_at'),
+           json_extract(excluded.report,'$.captured_at')))""",
+        (clip.id, str(path.relative_to(root)), report),
+    )
+    if clip.analysis.preview_sha256:
+        db.execute("INSERT OR IGNORE INTO video_outputs VALUES(?)", (clip.analysis.preview_sha256,))
+
+
+def assign_session(root: Path, clip_id: str, session: str | None) -> Clip:
+    with database(root) as db:
+        row = db.execute(
+            "UPDATE clips SET report=json_set(report,'$.session',?) WHERE id=? RETURNING report",
+            (session, clip_id),
+        ).fetchone()
+        if row is None:
+            raise Missing("Clip not found.")
+        return Clip.model_validate_json(row["report"])
 
 
 def find_clip(root: Path, clip_id: str) -> tuple[Path, Clip] | None:
@@ -277,7 +503,11 @@ def get_clip(root: Path, clip_id: str) -> tuple[Path, Clip]:
 
 def clips(root: Path) -> list[Clip]:
     with database(root) as db:
-        rows = db.execute("SELECT report FROM clips ORDER BY rowid DESC").fetchall()
+        rows = db.execute(
+            """SELECT report FROM clips ORDER BY julianday(COALESCE(
+               json_extract(report,'$.captured_at'),json_extract(report,'$.created'))) DESC,
+               rowid DESC"""
+        ).fetchall()
     return [Clip.model_validate_json(row["report"]) for row in rows]
 
 
@@ -303,6 +533,12 @@ def get_job(root: Path, job_id: str) -> Job:
     return Job.model_validate_json(row["record"])
 
 
+def list_jobs(root: Path) -> list[Job]:
+    with database(root) as db:
+        rows = db.execute("SELECT record FROM jobs ORDER BY rowid DESC").fetchall()
+    return [Job.model_validate_json(row["record"]) for row in rows]
+
+
 def save_job(root: Path, job: Job) -> Job:
     with database(root) as db:
         db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?)", (job.id, job.model_dump_json()))
@@ -310,8 +546,33 @@ def save_job(root: Path, job: Job) -> Job:
     return job
 
 
+class Cancelled(Problem):
+    """A cooperative checkpoint observed a cancelled or superseded attempt."""
+
+
+def checkpoint(root: Path, job: Job, amount: float, message: str) -> None:
+    """The stop decision and progress write are linearized against retry and cancel."""
+    with database(root) as db:
+        changed = db.execute(
+            """UPDATE jobs SET record=json_set(record,'$.status','running',
+               '$.progress',?,'$.message',?,'$.cancelable',json(?)) WHERE id=?
+               AND COALESCE(json_extract(record,'$.attempt'),1)=?
+               AND json_extract(record,'$.status') IN ('queued','running')""",
+            (
+                amount,
+                message,
+                "true" if job.cancelable and job.kind != "return" and amount < 1 else "false",
+                job.id,
+                job.attempt,
+            ),
+        )
+        if not changed.rowcount:
+            raise Cancelled("This job was cancelled.")
+        db.execute("UPDATE immich_transfers SET updated=? WHERE job_id=?", (now(), job.id))
+
+
 def update_progress(root: Path, job_id: str, amount: float, message: str) -> None:
-    save_job(root, Job(id=job_id, status="running", progress=amount, message=message))
+    checkpoint(root, get_job(root, job_id), amount, message)
 
 
 type Media = Literal["audio", "video"]
