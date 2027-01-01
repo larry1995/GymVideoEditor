@@ -168,15 +168,20 @@ function Assert-StudioShell([string]$Pane) {
     }
 }
 
-function Assert-StudioResume([string]$Command, [string]$Conversation, [string]$Role) {
+function Test-StudioPlainResume([string]$Command, [string]$Conversation, [string]$Role) {
     # A quoted startup prompt may contain the word "resume".
     $tokens = @([regex]::Matches($Command, '(?:[^\s"]+|"(?:\\"|[^"])*")+') | ForEach-Object { $_.Value.Trim('"') })
-    if (-not ($tokens -match '^(?:resume|--resume|--session-id)(?:=|$)')) { return }
+    if (-not ($tokens -match '^(?:resume|--resume|--session-id)(?:=|$)')) { return $false }
     $ids = @($tokens | ForEach-Object { ($_ -replace '^--(?:resume|session-id)=','').Trim('"') } |
         Where-Object { $_ -match '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$' })
     if ($ids.Count -ne 1 -or $ids[0] -ne $Conversation) {
         throw "The resume command for $Role does not confirm its Herdr conversation. Inspect the client before resuming."
     }
+    # Herdr restores a saved tab with just the client, resume verb and conversation ID.
+    $kind = Get-StudioKind $Role
+    $verb = if ($kind -eq 'codex') { 'resume' } else { '--resume' }
+    return $tokens.Count -eq 3 -and [IO.Path]::GetFileNameWithoutExtension($tokens[0]) -eq $kind -and
+        $tokens[1] -ceq $verb -and $tokens[2] -ceq $Conversation
 }
 
 function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
@@ -189,24 +194,36 @@ function Get-StudioAgentEvidence([object]$Agent, [string]$Role) {
     $cli = @($proc.foreground_processes | Where-Object { $_.name -in $kind,"$kind.exe" })
     if ($cli.Count -ne 1) { throw "Cannot identify one live $kind client in $Role." }
     $line = $cli[0].cmdline
-    if ($kind -eq 'claude') {
-        $modelOK = $line -match '--model\s+"?claude-opus-5-6"?(?:\s|$)' -and $line -match '--effort\s+"?max"?(?:\s|$)'
-    } else {
-        $modelOK = $line -match '(--model|-m)\s+"?gpt-6\.3-astra"?(?:\s|$)' -and $line -match 'model_reasoning_effort=max'
-        if (-not $modelOK -and $Role -eq 've-lead') {
-            $screen = Invoke-StudioProgram 'herdr.exe' @('--session',$session,'agent','read',$Agent.pane_id,'--source','visible','--lines','12')
-            $modelOK = $screen -match '(?im)^\s*GPT-6\.3 Astra max(?:\s|$)'
-        }
-    }
-    if (-not $modelOK) { throw "Cannot verify $(Get-StudioModel $Role) at maximum effort in $Role. Check the client model selector." }
     if (!$Agent.PSObject.Properties['agent_session'] -or $Agent.agent_session.kind -ne 'id' -or
         $Agent.agent_session.value -notmatch '^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$') {
         throw "$Role has no verified conversation yet. Check the folder prompt or sign-in in its named tab."
     }
-    Assert-StudioResume $line $Agent.agent_session.value $Role
+    $restored = Test-StudioPlainResume $line $Agent.agent_session.value $Role
+    $model = ((Get-StudioModel $Role) -split '@')[0]
+    $effort = 'max'
+    if ($kind -eq 'claude') {
+        $modelOK = $line -match '--model\s+"?claude-opus-5-6"?(?:\s|$)' -and $line -match '--effort\s+"?max"?(?:\s|$)'
+        if ($restored -and $secondReviewer -in $roles -and $Agent.agent_status -eq 'blocked') {
+            $saved = @(Get-StudioConversations | Where-Object Name -eq $Role)
+            $screen = Invoke-StudioProgram 'herdr.exe' @('--session',$session,'agent','read',$Agent.pane_id,'--source','visible','--lines','12')
+            if ($saved.Count -eq 1 -and $saved[0].Conversation -ceq $Agent.agent_session.value -and
+                $screen -match "You've hit your weekly limit") {
+                # The saved plan benches both workers and assigns both reviews to Codex.
+                $model = 'quota-blocked'
+                $effort = 'unknown'
+            }
+        }
+    } else {
+        $modelOK = $line -match '(--model|-m)\s+"?gpt-6\.3-astra"?(?:\s|$)' -and $line -match 'model_reasoning_effort=max'
+        if (-not $modelOK -and ($restored -or $Role -eq 've-lead')) {
+            $screen = Invoke-StudioProgram 'herdr.exe' @('--session',$session,'agent','read',$Agent.pane_id,'--source','visible','--lines','12')
+            $modelOK = $screen -match '(?im)^\s*GPT-6\.3 Astra max\s+·\s+'
+        }
+    }
+    if (-not $modelOK -and $model -ne 'quota-blocked') { throw "Cannot verify $(Get-StudioModel $Role) at maximum effort in $Role. Check the client model selector." }
     [pscustomobject]@{
         Name=$Role; Pane=$Agent.pane_id; Tab=$Agent.tab_id; Client=$kind
-        Model=((Get-StudioModel $Role) -split '@')[0]; Effort='max'; State=$Agent.agent_status
+        Model=$model; Effort=$effort; State=$Agent.agent_status
         Conversation=$Agent.agent_session.value; Process=$cli[0].pid
     }
 }
@@ -562,7 +579,8 @@ function Start-StudioRun {
     if (@($onDuty | Where-Object State -in 'blocked','unknown').Count) {
         Write-Warning 'One or more clients need attention. Inspect the named tab. The manager can still supervise other roles.'
     }
-    if (-not $current.manager.running -and -not $current.all_done) {
+    if (-not $current.manager.running -and -not $current.all_done -and $current.counts.landed -eq 0 -and
+        $current.milestones[0].attempt -eq 0 -and $current.milestones[0].status -eq 'pending') {
         Invoke-StudioProgram 'orch.cmd' @('start') | Write-Host
     }
     $check = Invoke-StudioProgram 'orch.cmd' @('team','up','--dry-run')
