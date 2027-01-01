@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
 from io import BufferedReader
@@ -55,7 +55,7 @@ from .downloads import (
 from .editing import picture_path, synchronize, verified_export
 from .footage import checked_preview, current_analysis, plan_cut, preview_path
 from .jobs import Work, diagnostic, enqueue
-from .library import index_audio, retag
+from .library import index_audio, refresh_analysis, retag
 from .matching import popularity, recommendations, styles
 from .media import FFMPEG, InputFile, check_tools, run, stage, stage_audio
 from .models import (
@@ -85,13 +85,14 @@ from .models import (
     VideoInbox,
 )
 from .playback import (
+    CheckedFileResponse,
     PlaybackResponse,
     PreviewHandles,
     install_playback,
-    music_preview,
 )
 from .pose import Progress
 from .providers import Feed, feeds
+from .rhythm import ANALYSIS_VERSION as AUDIO_VERSION
 from .storage import (
     Media,
     assign_session,
@@ -106,7 +107,7 @@ from .storage import (
     initialize,
     list_jobs,
     normalized,
-    original_audio,
+    original_recording,
     preferences,
     published,
     require_space,
@@ -713,14 +714,27 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         checked_lossless(root, track_by_id(catalog(root), track_id))
         return queue_music(partial(download_lossless, root, track_id))
 
+    def response_files() -> Iterator[ExitStack]:
+        with ExitStack() as files:
+            yield files
+
+    ResponseFiles = Annotated[ExitStack, Depends(response_files)]
+
+    def checked_music(files: ExitStack, path: Path, digest: str) -> BufferedReader:
+        """Catalog hashes can be cached. Recheck the open file and keep it through delivery."""
+        source = files.enter_context(media.checked_media(path))
+        if media.checked_digest(path, source) != digest:
+            raise PublicProblem("Music file changed. Restore it and rescan the library.")
+        return source
+
     @app.get("/api/tracks/{track_id}/lossless")
-    def save_lossless(track_id: Key) -> FileResponse:
+    def save_lossless(track_id: Key, files: ResponseFiles) -> FileResponse:
         track = track_by_id(catalog(root), track_id)
         release, edition = checked_lossless(root, track)
         if not track.lossless or not track.lossless.local or not track.origin:
             raise Missing("Download the lossless recording into Library first.")
-        return FileResponse(
-            lossless_path(root, edition),
+        return CheckedFileResponse(
+            checked_music(files, lossless_path(root, edition), edition.sha256),
             media_type=MIME[edition.format][0],
             filename=release_name(release, edition.format),
         )
@@ -729,7 +743,7 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         if grant is not None:
             yield grant
             return
-        with music_preview(root, track_id) as audio:
+        with previews.music_preview(track_id) as audio:
             yield audio
 
     @app.get("/api/tracks/{track_id}/audio")
@@ -737,23 +751,26 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         return PlaybackResponse(audio, None)
 
     @app.get("/api/tracks/{track_id}/cover")
-    def album_cover(track_id: Key) -> FileResponse:
+    def album_cover(track_id: Key, files: ResponseFiles) -> FileResponse:
         recording = published(root, track_id)
         if not recording or not recording.cover:
             raise Missing("This recording has no verified album cover.")
         path = shared.local_cover(root, recording.cover)
         if not verified_music_file(path, recording.cover):
             raise Missing("Cover changed or missing. Rescan the music library.")
-        return FileResponse(path, media_type="image/jpeg")
+        return CheckedFileResponse(checked_music(files, path, recording.cover), "image/jpeg", None)
 
     @app.get("/api/tracks/{track_id}/original")
-    def downloaded_recording(track_id: Key) -> FileResponse:
-        track = track_by_id(catalog(root), track_id)
-        if not track.local_name:
+    def downloaded_recording(track_id: Key, files: ResponseFiles) -> FileResponse:
+        recording = original_recording(root, track_id)
+        if not recording["name"]:
             raise Missing("Link or download the full recording into Library first.")
-        path, _ = original_audio(root, track_id)
-        return FileResponse(
-            path, media_type=MIME[path.suffix[1:].upper()][0], filename=track.local_name
+        path = root / recording["path"]
+        suffix = check_extension(path.name, "audio")
+        return CheckedFileResponse(
+            checked_music(files, path, recording["digest"]),
+            media_type=MIME[suffix[1:].upper()][0],
+            filename=recording["name"],
         )
 
     @app.get("/api/tracks/{track_id}/mp3")
@@ -766,7 +783,15 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
 
     @app.get("/api/tracks/{track_id}/analysis")
     def audio_analysis(track_id: Key) -> AudioAnalysis:
-        return get_audio(root, track_id)[1]
+        """An explicit analysis request also upgrades a selected song when scans are disabled."""
+        _, analysis = get_audio(root, track_id)
+        if analysis.analysis_version < AUDIO_VERSION:
+            with import_lock:
+                refresh_analysis(root, track_id)
+                _, analysis = get_audio(root, track_id)
+            if analysis.analysis_version < AUDIO_VERSION:
+                raise PublicProblem("The recording changed during analysis. Rescan the library.")
+        return analysis
 
     @app.get("/api/video/inbox")
     def video_inbox() -> VideoInbox:
@@ -827,9 +852,8 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         if path.parent != root / "video":
             raise PublicProblem("Unexpected original location. Check the library.")
         with media.checked_media(path) as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != clip.id:
+            if media.checked_digest(path, source) != clip.id:
                 raise PublicProblem("The original video changed. Restore it before downloading.")
-            source.seek(0)
             yield source
 
     @app.get("/api/clips/{clip_id}/original")
@@ -872,7 +896,7 @@ fetch("/api/session", {method:"POST", headers:{"X-VideoEditor-Launch":code},
         """Audition a local track using the same full-length automatic cue as the export."""
         cut = plan_cut(editing_clip(clip_id).analysis, CutSettings())
         track = track_by_id(catalog(root), track_id)
-        _, analysis = get_audio(root, track_id)
+        analysis = audio_analysis(track_id)
         choice = Choice(track_id=track_id, cue=None)
         return synchronize(cut, track, analysis, choice, "local", "Instagram Reels")
 

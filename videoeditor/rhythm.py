@@ -6,13 +6,20 @@ from typing import NamedTuple
 import numpy as np
 from scipy import signal
 from scipy.ndimage import gaussian_filter1d, maximum_filter1d, median_filter, uniform_filter1d
+from scipy.special import bdtrc
 
 from .media import RATE, Curve, Signal
 from .models import AudioAnalysis, PublicProblem, Segment
 
+# Raise this when results change, so saved analyses are refreshed from the original recording.
+ANALYSIS_VERSION = 6
 HOP = RATE // 100
 WINDOW = 1024
 INTERVAL = 0.25
+# Attacks further than this from a beat do not confirm it. The editor uses the same tolerance.
+BEAT_TOLERANCE = 0.075
+# Accept a tempo or bar start only if unrelated attacks would look like it in under 2% of cases.
+CHANCE = 0.02
 
 
 class Features(NamedTuple):
@@ -61,6 +68,58 @@ def onset_envelope(flux: Curve) -> Curve:
     return normalize(gaussian_filter1d(novelty, sigma=0.9))
 
 
+def unlikely(hits: int, trials: int, chance: float, choices: int) -> bool:
+    """Compare a pattern with unrelated events. Trying several choices makes a lucky hit likelier."""
+    return trials > 0 and choices * float(bdtrc(hits - 1, trials, chance)) < CHANCE
+
+
+def distance(times: Curve, onsets: Curve) -> Curve:
+    """Seconds from each time to the nearest attack."""
+    after = np.clip(np.searchsorted(onsets, times), 1, len(onsets) - 1)
+    return np.minimum(np.abs(times - onsets[after - 1]), np.abs(onsets[after] - times))
+
+
+def tempo_confidence(onsets: Curve, beats: Curve, beat: float) -> float | None:
+    """Require repeated attacks on the same audible grid. Silence cannot add evidence."""
+    if len(onsets) < 2 or len(beats) < 2:
+        return None
+    tolerance = 0.03
+    # A subdivision away from the beat cannot succeed, so it is not a trial.
+    anchors = onsets[distance(onsets, beats) <= BEAT_TOLERANCE]
+    current = anchors[anchors + beat <= onsets[-1] + tolerance]
+    repeated = int(
+        np.count_nonzero(
+            (distance(current + beat, onsets) <= tolerance)
+            & (distance(current + beat, beats) <= BEAT_TOLERANCE)
+        )
+    )
+    # A trial looks only one beat ahead, regardless of the gap to the next attack.
+    span = float(np.minimum(np.diff(onsets), beat).sum())
+    chance = 2 * tolerance * len(onsets) / max(span, tolerance)
+    # beat_period chooses the best of 64 lags.
+    if chance >= 1 or not unlikely(repeated, len(current), chance, 64):
+        return None
+    return (repeated / len(current) - chance) / (1 - chance)
+
+
+def catalog_analysis(saved: AudioAnalysis) -> AudioAnalysis:
+    """Recheck the saved evidence before ranking earlier tempos, without decoding audio."""
+    if not 2 <= saved.analysis_version < ANALYSIS_VERSION or not saved.bpm:
+        return saved
+    confidence = tempo_confidence(np.asarray(saved.onsets), np.asarray(saved.beats), 60 / saved.bpm)
+    if confidence is not None:
+        return saved.model_copy(update={"tempo_confidence": round(confidence, 3)})
+    return saved.model_copy(
+        update={
+            "bpm": None,
+            "beats": (),
+            "downbeats": (),
+            "tempo_confidence": None,
+            "downbeat_confidence": None,
+        }
+    )
+
+
 def beat_period(env: Curve) -> float | None:
     """Estimate period from autocorrelation peaks, rewarding regularly recurring subdivisions."""
     if len(env) < 300:
@@ -83,11 +142,14 @@ def beat_period(env: Curve) -> float | None:
     # A period rounded to a 10 ms frame drifts by up to 1.5 frames at the third pulse.
     twice = maximum_filter1d(ac, size=3)[2 * valid]
     thrice = maximum_filter1d(ac, size=5)[3 * valid]
-    recurrence = ac[valid] + 0.43 * twice + 0.2 * thrice
-    # Resolve octave ambiguity from observed attacks, independent of the middle-tempo prior.
+    # A half-frame lag can hide the faster pulse. Estimate each peak between samples.
+    left, center, right = ac[valid - 1], ac[valid], ac[valid + 1]
+    height = center + (left - right) ** 2 / (8 * np.maximum(2 * center - left - right, 1e-8))
+    # A bar accent boosts just one of the three peaks at half tempo. Compare typical support.
+    recurrence = np.median(np.stack((height, twice, thrice)), axis=0)
     faster = valid[
         (np.abs(2 * valid - best) <= 1)
-        & (ac[valid] >= 0.95 * ac[best])
+        & (height >= 0.95 * height[preferred])
         & (recurrence >= 0.95 * recurrence[preferred])
     ]
     return refine_period(ac, int(faster[0]) if len(faster) else best)
@@ -105,8 +167,8 @@ def refine_period(ac: Curve, best: int) -> float:
     return float(np.median(estimates))
 
 
-def beat_grid(env: Curve, bass: Curve, period: float) -> tuple[Curve, Curve]:
-    """Select a pulse phase then follow nearby attacks. Estimate a four-beat bar phase."""
+def beat_grid(env: Curve, bass: Curve, period: float) -> Curve:
+    """Select a pulse phase then follow nearby attacks. Count through silence to keep the bar."""
     envelope = env + 0.25 * normalize(bass)
     phase = np.rint(np.arange(len(env)) % period).astype(int) % round(period)
     totals = np.bincount(phase, weights=envelope, minlength=round(period))
@@ -126,18 +188,41 @@ def beat_grid(env: Curve, bass: Curve, period: float) -> tuple[Curve, Curve]:
         elif indices and center < len(env) and center - indices[-1] > period / 2:
             indices.append(center)
         cursor += period + correction * 0.4
-    idx = np.array(indices, dtype=int)
-    if len(idx) < 4:
-        return idx / 100.0, np.array([], dtype=float)
-    accents = env[idx] + normalize(bass)[np.minimum(idx + 3, len(bass) - 1)]
-    downbeat = int(np.argmax([np.mean(accents[phase_id::4]) for phase_id in range(4)]))
-    return idx / 100.0, idx[downbeat::4] / 100.0
+    return np.array(indices, dtype=int) / 100.0
+
+
+def bar_starts(beats: Curve, rms: Curve) -> tuple[Curve, float | None]:
+    """Find four-beat bars where single beats stand out by 1 dB from the three on either side."""
+    if len(beats) < 4:
+        return np.array([], dtype=float), None
+    frames = np.rint(beats * 100).astype(int)
+    level = np.array([np.max(rms[max(0, frame - 2) : frame + 8]) for frame in frames])
+    around = np.array(
+        [max(*level[max(0, i - 3) : i], *level[i + 1 : i + 4]) for i in range(len(level))]
+    )
+    accented = np.flatnonzero(level > 1.12 * around)
+    counts = np.bincount(accented % 4, minlength=4)
+    phase = int(np.argmax(counts))
+    if not unlikely(int(counts[phase]), len(accented), 0.25, 4):
+        return np.array([], dtype=float), None
+    return beats[phase::4], float(counts[phase] / len(accented))
 
 
 def energy_curve(rms: Curve) -> Curve:
     """An amplitude envelope relative to this recording's loud sections."""
     blocks = np.add.reduceat(rms**2, np.arange(0, len(rms), 25))
     return np.sqrt(normalize(np.sqrt(blocks / 25.0)))
+
+
+def transition_times(curve: Curve) -> tuple[float, ...]:
+    """Locate sustained rises and falls by comparing two seconds on each side."""
+    width = round(2 / INTERVAL)
+    if len(curve) < 2 * width + 1:
+        return ()
+    averages = np.lib.stride_tricks.sliding_window_view(curve, width).mean(axis=1)
+    change = np.abs(averages[width:] - averages[:-width])
+    peaks = signal.find_peaks(change, height=0.18, distance=width, prominence=0.1)[0]
+    return tuple(float((index + width) * INTERVAL) for index in peaks)
 
 
 def drop_times(curve: Curve, bass: Curve, onsets: Curve) -> tuple[float, ...]:
@@ -216,10 +301,24 @@ def analyze_audio(samples: Signal) -> AudioAnalysis:
         raise PublicProblem("Choose a non-silent track at least one second long.")
     features = spectrum(samples)
     envelope = onset_envelope(features.flux)
-    onsets = signal.find_peaks(envelope, height=0.2, distance=7, prominence=0.14)[0] / 100.0
-    period = beat_period(envelope)
-    empty = np.array([], dtype=float)
-    beats, downbeats = beat_grid(envelope, features.bass, period) if period else (empty, empty)
+    peaks = signal.find_peaks(envelope, height=0.2, distance=7, prominence=0.14)[0]
+    onsets = peaks / 100.0
+    # Retain the contrast between the main pulse and softer subdivisions.
+    period = beat_period(envelope * maximum_filter1d(features.rms, size=7))
+    grid = (
+        beat_grid(envelope, features.bass, period)
+        if period and len(onsets) > 1
+        else np.array([], dtype=float)
+    )
+    # The grid counts through silence. Only sounding beats can support the tempo.
+    beats = grid[distance(grid, onsets) <= BEAT_TOLERANCE] if len(grid) else grid
+    tempo = tempo_confidence(onsets, beats, period / 100) if period else None
+    if tempo is None:
+        period = None
+        grid = beats = np.array([], dtype=float)
+    downbeats, bars = bar_starts(grid, features.rms)
+    if len(downbeats):
+        downbeats = downbeats[distance(downbeats, onsets) <= BEAT_TOLERANCE]
     curve = energy_curve(features.rms)
     drops = drop_times(curve, features.bass, onsets)
     choruses = chorus_times(features.chroma, curve)
@@ -233,9 +332,14 @@ def analyze_audio(samples: Signal) -> AudioAnalysis:
         curve_interval=INTERVAL,
         energy_curve=tuple(curve.round(3)),
         onsets=tuple(onsets),
+        onset_strengths=tuple(envelope[peaks].round(4)),
+        transitions=transition_times(curve),
         beats=tuple(beats),
         downbeats=tuple(downbeats),
         drops=drops,
         choruses=choruses,
         segments=best_segments(duration, curve, downbeats, drops, choruses),
+        tempo_confidence=round(tempo, 3) if tempo is not None else None,
+        downbeat_confidence=round(bars, 3) if bars is not None else None,
+        analysis_version=ANALYSIS_VERSION,
     )

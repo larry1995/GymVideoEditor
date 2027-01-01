@@ -40,7 +40,11 @@ type Genre = Literal[
     "Chinese Pop",
     "J-Pop",
     "K-Pop",
+    "Brazilian Phonk",
+    "Trap",
+    "Industrial Techno",
 ]
+type Preset = Literal["cinematic", "phonk", "log", "documentary", "social"]
 type Mode = Literal["social", "local"]
 type Aspect = Literal["source", "portrait"]
 
@@ -58,6 +62,9 @@ class Preferences(Record):
     genres: tuple[Genre, ...]
     blocked: tuple[Key, ...]
     popularity_weight: Level
+    # Missing in preferences saved by earlier versions.
+    favorites: tuple[Key, ...] = Field(default=(), max_length=1000)
+    languages: tuple[Name, ...] = Field(default=(), max_length=20)
 
 
 class Song(Record):
@@ -126,6 +133,14 @@ class AudioAnalysis(Record):
     drops: tuple[float, ...]
     choruses: tuple[float, ...]
     segments: tuple[Segment, ...]
+    onset_strengths: tuple[Level, ...] = ()
+    transitions: tuple[Seconds, ...] = ()
+    loudness_lufs: float | None = None
+    # Missing in earlier analyses, which always reported a tempo and bar starts.
+    tempo_confidence: Level | None = None
+    downbeat_confidence: Level | None = None
+    # Analyses saved before the tempo checks have no version.
+    analysis_version: int = Field(default=1, ge=1)
 
 
 class MusicSource(Record):
@@ -155,6 +170,10 @@ class Track(Song):
     blocked: bool
     uses: int
     analysis_summary: str | None
+    # None without a playable recording. Version 2 already measured tempo, but not LUFS.
+    analysis_state: Literal["current", "earlier"] | None = None
+    tempo_confidence: Level | None = None
+    downbeat_confidence: Level | None = None
     ai_music: bool = False
     album: str | None = None
     library_format: str | None = None
@@ -259,12 +278,15 @@ class Match(Record):
     track: Track
     score: float
     factors: tuple[Factor, ...]
+    # Where the catalog lists this song. It is not proof that an account may use it.
+    platform: Platform | None = None
 
 
 class MatchRequest(Record):
     settings: CutSettings
     pool: Literal["all", "local", "trending", "downloads"]
     exclude: tuple[Key, ...] = ()
+    preset: Preset | None = None
 
 
 class MatchResult(Record):

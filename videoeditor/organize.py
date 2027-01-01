@@ -9,9 +9,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import beetlib, musicbrainz, shared
-from .media import decode_audio
+from .library import verified_analysis
 from .models import AudioAnalysis, Problem, Record, Song
-from .rhythm import analyze_audio
 from .storage import database, normalized, now, verified_music_file
 
 logger = logging.getLogger(__name__)
@@ -182,7 +181,7 @@ def publish(root: Path, item: Recording) -> tuple[shared.Publication, str | None
             if item.previous and item.previous.source == item.source.stem:
                 upgraded = item.previous.analysis
             if not upgraded:
-                upgraded = analyze_audio(decode_audio(item.source, 1801))
+                upgraded = verified_analysis(item.source, item.source.stem)
         analysis = upgraded or item.analysis
         details = edition(root, item, staged, analysis)
         tags = details.tags

@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +16,9 @@ from .models import (
     Match,
     MatchRequest,
     MatchResult,
+    Platform,
     Preferences,
+    Preset,
     Track,
 )
 from .storage import database, normalized, now, preferences
@@ -41,14 +44,25 @@ GENRE_ALIASES = {
     ),
     "J-Pop": ("j-pop", "jpop", "japanese pop"),
     "K-Pop": ("k-pop", "kpop", "korean pop"),
+    "Brazilian Phonk": ("brazilian phonk", "phonk brasileiro"),
+    "Trap": ("trap",),
+    "Industrial Techno": ("industrial techno",),
 }
 LIFT_STYLES: dict[Exercise, tuple[str, ...]] = {
-    "Squat": ("Hardstyle", "Rap", "Phonk", "Rock", "EDM"),
+    "Squat": ("Hardstyle", "Rap", "Phonk", "Rock", "EDM", "Industrial Techno"),
     "Bench press": ("Hip-Hop", "Rap", "R&B", "Rock", "Phonk"),
-    "Deadlift": ("Phonk", "Hardstyle", "Rock", "Cinematic", "Rap"),
+    "Deadlift": ("Phonk", "Hardstyle", "Rock", "Cinematic", "Rap", "Industrial Techno"),
     "Overhead press": ("EDM", "Hardstyle", "Hip-Hop", "Pop", "Rock"),
     "General training": ("Pop", "Hip-Hop", "EDM", "J-Pop", "Chinese Pop", "K-Pop"),
 }
+PRESET_STYLES: dict[Preset, tuple[str, ...]] = {
+    "cinematic": ("Cinematic", "Rock"),
+    "phonk": ("Brazilian Phonk", "Phonk"),
+    "log": ("Hip-Hop", "R&B", "Pop"),
+    "documentary": ("Cinematic", "Hip-Hop", "R&B"),
+    "social": ("Trap", "EDM", "Pop", "Phonk"),
+}
+PLATFORMS: tuple[Platform, ...] = ("Instagram Reels", "TikTok", "YouTube Shorts")
 
 
 def styles(track: Track) -> set[str]:
@@ -62,12 +76,73 @@ def styles(track: Track) -> set[str]:
     return tags
 
 
+def chart_signal(track: Track) -> tuple[float, str] | None:
+    """Keep the winning ranking signal paired with its actual source and observation date."""
+    signals: list[tuple[float, str]] = []
+    for credit in track.sources:
+        when = f" · {credit.as_of}" if credit.as_of else ""
+        if credit.popularity is not None:
+            label = f"{credit.platform} popularity {credit.popularity:g}/100{when}"
+            signals.append((credit.popularity, label))
+        if credit.rank is not None:
+            relative = 100 / (1 + (credit.rank - 1) / 25)
+            signals.append((relative, f"{credit.platform} #{credit.rank}{when}"))
+    return max(signals) if signals else None
+
+
 def popularity(track: Track) -> float | None:
-    """A local ranking signal on a 0-100 scale. Never substitute it for a provider's metric."""
-    observed = [c.popularity for c in track.sources if c.popularity is not None]
-    relative = [100 / (1 + (c.rank - 1) / 25) for c in track.sources if c.rank is not None]
-    scores = observed + relative
-    return max(scores) if scores else None
+    """A local 0-100 ranking signal. Provider values remain separate in the credits."""
+    signal = chart_signal(track)
+    return signal[0] if signal else None
+
+
+def listed_platform(track: Track) -> Platform | None:
+    """Suggest only a listed short-video platform. A music chart alone proves no availability."""
+    names = {p.casefold(): p for p in PLATFORMS}
+    names["tiktok cml"] = "TikTok"
+    choices = [
+        (credit.rank or math.inf, platform)
+        for credit in track.sources
+        if (platform := names.get(credit.platform.casefold()))
+    ]
+    return min(choices)[1] if choices else None
+
+
+def points(match: Match) -> float:
+    """The full total. The shown 0-100 score cannot separate several strong or weak songs."""
+    return round(sum(f.points for f in match.factors), 1)
+
+
+def rated(track: Track, factors: tuple[Factor, ...]) -> Match:
+    total = sum(f.points for f in factors)
+    return Match(
+        track=track,
+        score=round(max(0.0, min(100.0, total)), 1),
+        factors=factors,
+        platform=listed_platform(track),
+    )
+
+
+def unknowns(track: Track, prefs: Preferences) -> tuple[str, ...]:
+    """Say which facts are missing or unchecked, so a low score is not read as a bad fit."""
+    found: list[str] = []
+    if not track.local:
+        tempo = "listed tempo not checked" if track.bpm else "tempo unknown"
+        level = "listed energy not checked" if track.energy is not None else "energy unknown"
+        found.append(f"No local recording · {tempo} · {level}")
+    elif track.analysis_state == "earlier" and track.bpm and track.tempo_confidence is None:
+        found.append("Earlier analysis · tempo and bars not checked yet")
+    elif not track.bpm:
+        found.append("No steady beat found in the recording")
+    if track.duration is None:
+        found.append("Length unknown · check that it covers the edit")
+    if popularity(track) is None:
+        found.append("No chart position or popularity reported")
+    if not styles(track):
+        found.append("No known style listed")
+    if prefs.languages and not track.language:
+        found.append("Language not listed")
+    return tuple(found)
 
 
 def score(
@@ -94,15 +169,22 @@ def score(
     fit = [style for style in LIFT_STYLES[exercise] if style in tags]
     if fit:
         factors.append(factor(f"{exercise} · {fit[0]}", 16))
+    suited = [s for s in PRESET_STYLES[request.preset] if s in tags] if request.preset else []
+    if suited:
+        factors.append(factor(f"Suits the {request.preset} preset · {suited[0]}", 12))
     target = round(86 + 36 * footage.speed + 34 * intensity)
-    if track.bpm:
+    if track.bpm and (track.analysis_state != "earlier" or track.tempo_confidence is not None):
         difference = min(abs(target - track.bpm * scale) for scale in (0.5, 1, 2))
         quality = math.exp(-0.5 * (difference / 23) ** 2)
+        prefix = "" if track.local else "Listed "
         factors.append(
-            factor(f"{track.bpm:g} BPM · target {target}, including half/double time", 16 * quality)
+            factor(
+                f"{prefix}{track.bpm:g} BPM · target {target}, including half/double time",
+                16 * quality,
+            )
         )
     elif tags & (
-        {"Hardstyle", "Phonk", "EDM", "Rock"}
+        {"Hardstyle", "Phonk", "EDM", "Rock", "Industrial Techno"}
         if footage.speed > 0.53
         else {"Hip-Hop", "R&B", "Cinematic", "Rap"}
     ):
@@ -110,17 +192,17 @@ def score(
     if track.energy is not None:
         factors.append(
             factor(
-                f"Energy {track.energy:.0%} vs intensity {intensity:.0%}",
+                f"{'Energy' if track.local else 'Listed energy'} {track.energy:.0%} vs intensity {intensity:.0%}",
                 15 * (1 - abs(track.energy - intensity)),
             )
         )
     elif tags & (
-        {"Rock", "EDM", "Rap", "Hardstyle", "Phonk"}
+        {"Rock", "EDM", "Rap", "Hardstyle", "Phonk", "Industrial Techno"}
         if intensity > 0.6
         else {"Pop", "Hip-Hop", "R&B"}
     ):
         factors.append(factor("Style suits intensity · energy unknown", 5))
-    dark = {"Cinematic", "Phonk", "Rock", "Rap", "Hardstyle"}
+    dark = {"Cinematic", "Phonk", "Rock", "Rap", "Hardstyle", "Industrial Techno"}
     bright = {"EDM", "Pop", "K-Pop", "J-Pop", "Chinese Pop"}
     mood = (
         dark
@@ -140,25 +222,27 @@ def score(
             factors.append(factor("Shorter than the protected cut", -24))
     if track.local:
         factors.append(factor("Local recording analyzed", 6))
-    rank = popularity(track)
-    if rank is not None:
-        best = next((c for c in track.sources if c.rank), None)
-        label = f"{best.platform} #{best.rank}" if best else "Reported popularity"
-        factors.append(factor(label, 25 * prefs.popularity_weight * rank / 100))
+    signal = chart_signal(track)
+    if signal:
+        strength, label = signal
+        factors.append(factor(label, 25 * prefs.popularity_weight * strength / 100))
     if any(
-        c.source in ("shazam-viral", "tiktok-cml", "viral-workout")
-        or c.platform in ("Instagram Reels", "TikTok", "YouTube Shorts")
+        c.source in ("shazam-viral", "tiktok-cml", "viral-workout") or c.platform in PLATFORMS
         for c in track.sources
     ):
         factors.append(factor("Social discovery", 20))
     if any("workout" in c.source.casefold() or c.source == "itunes-50" for c in track.sources):
         factors.append(factor("Workout selection", 7))
-    if intensity >= 0.65 and tags & {"Hardstyle", "Phonk"}:
+    if intensity >= 0.65 and tags & {"Hardstyle", "Phonk", "Industrial Techno"}:
         factors.append(factor("High-intensity style heuristic", 8))
     artist = normalized(track.artist or "")
     credits = {artist, *re.split(r", | & | feat\. | x ", artist)}
     if any(normalized(name) in credits for name in prefs.artists):
         factors.append(factor("Favorite artist", 25))
+    if track.id in prefs.favorites:
+        factors.append(factor("Favorite song", 30))
+    if track.language and normalized(track.language) in map(normalized, prefs.languages):
+        factors.append(factor(f"Preferred language · {track.language}", 10))
     preferred = [g for g in prefs.genres if g in tags]
     if preferred:
         factors.append(factor(f"Favorite style · {preferred[0]}", 16))
@@ -168,30 +252,25 @@ def score(
         factors.append(factor(f"Used {track.uses} times", -min(18, track.uses * 4)))
     if track.id in recent_shows and track.id not in recent_use:
         factors.append(factor("Suggested for another clip in the last 14 days", -33))
+    factors.extend(factor(reason, 0) for reason in unknowns(track, prefs))
     if not factors:
         factors.append(factor("No measured features or matching preferences yet", 0))
-    total = max(0.0, min(100.0, sum(f.points for f in factors)))
-    return Match(track=track, score=round(total, 1), factors=tuple(factors))
+    return rated(track, tuple(factors))
 
 
-def recommendations(root: Path, clip: Clip, request: MatchRequest) -> MatchResult:
-    cut = plan_cut(clip.analysis, request.settings)
-    prefs = preferences(root)
-    cutoff = (datetime.now(UTC) - timedelta(days=14)).isoformat()
-    with database(root) as db:
-        used = {
-            row[0] for row in db.execute("SELECT song_id FROM edits WHERE created>?", (cutoff,))
-        }
-        shown = {
-            row[0]
-            for row in db.execute(
-                "SELECT song_id FROM suggestions WHERE clip_id!=? AND presented>?",
-                (clip.id, cutoff),
-            )
-        }
+def rank(
+    tracks: Iterable[Track],
+    clip: Clip,
+    request: MatchRequest,
+    cut: Cut,
+    prefs: Preferences,
+    used: set[str],
+    shown: set[str],
+) -> tuple[Match, ...]:
+    """Pick up to five songs without I/O. Equal totals follow the track ID, so order never drifts."""
     excluded = set(request.exclude)
     results: list[Match] = []
-    for track in catalog(root):
+    for track in tracks:
         if track.blocked or track.id in excluded or track.ai_music:
             continue
         if request.pool == "local" and (not track.local or (track.duration or 0) < cut.duration):
@@ -205,7 +284,7 @@ def recommendations(root: Path, clip: Clip, request: MatchRequest) -> MatchResul
         if not track.local and not track.artist:
             continue
         results.append(score(track, clip, request, cut, prefs, used, shown))
-    ranked = sorted(results, key=lambda match: (-match.score, match.track.id))
+    ranked = sorted(results, key=lambda match: (-points(match), match.track.id))
     selected: list[Match] = []
     artists: set[str] = set()
     styles_used: list[set[str]] = []
@@ -218,24 +297,33 @@ def recommendations(root: Path, clip: Clip, request: MatchRequest) -> MatchResul
             repeated = sum(bool(previous & tags) for previous in styles_used)
             penalty = (22 if artist in artists else 0) + min(16, repeated * 4)
             if penalty:
-                candidates.append(
-                    Match(
-                        track=match.track,
-                        score=max(0.0, round(match.score - penalty, 1)),
-                        factors=(
-                            *match.factors,
-                            Factor(reason="Artist or style already in this set", points=-penalty),
-                        ),
-                    )
-                )
+                repeat = Factor(reason="Artist or style already in this set", points=-penalty)
+                candidates.append(rated(match.track, (*match.factors, repeat)))
             else:
                 candidates.append(match)
-        best = max(candidates, key=lambda m: m.score)
+        best = max(candidates, key=points)
         selected.append(best)
         artists.add(normalized(best.track.artist or best.track.id))
         styles_used.append(styles(best.track))
         ranked = [m for m in ranked if m.track.id != best.track.id]
-    top = tuple(selected)
+    return tuple(selected)
+
+
+def recommendations(root: Path, clip: Clip, request: MatchRequest) -> MatchResult:
+    cut = plan_cut(clip.analysis, request.settings)
+    cutoff = (datetime.now(UTC) - timedelta(days=14)).isoformat()
+    with database(root) as db:
+        used = {
+            row[0] for row in db.execute("SELECT song_id FROM edits WHERE created>?", (cutoff,))
+        }
+        shown = {
+            row[0]
+            for row in db.execute(
+                "SELECT song_id FROM suggestions WHERE clip_id!=? AND presented>?",
+                (clip.id, cutoff),
+            )
+        }
+    top = rank(catalog(root), clip, request, cut, preferences(root), used, shown)
     with database(root) as db:
         db.executemany(
             "INSERT OR REPLACE INTO suggestions VALUES(?,?,?)",

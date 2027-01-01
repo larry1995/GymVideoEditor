@@ -1,5 +1,6 @@
 """Index local audio once. Content identity, chart identity and display tags stay separate."""
 
+import logging
 import re
 import sqlite3
 from collections.abc import Callable
@@ -14,23 +15,34 @@ from .media import (
     InputFile,
     Signal,
     audio_stream,
+    checked_digest,
+    checked_media,
     decode_audio,
     discard_upload,
     fingerprint,
+    integrated_loudness,
     probe,
     processing_upload,
     publish_upload,
     verify_original,
     video_stream,
 )
-from .models import AudioAnalysis, Missing, MusicSource, PublicProblem, Song, Track
-from .rhythm import analyze_audio
-from .storage import check_extension, database, now, song_key
+from .models import AudioAnalysis, Missing, MusicSource, Problem, PublicProblem, Song, Track
+from .rhythm import ANALYSIS_VERSION, analyze_audio
+from .storage import check_extension, database, now, song_key, verified_music_file
+
+logger = logging.getLogger(__name__)
 
 
 class ImportResult(NamedTuple):
     id: str
     duplicate: bool
+
+
+def recording_analysis(path: Path, samples: Signal) -> AudioAnalysis:
+    """Cache timing on the analysis mix and loudness on the actual recording."""
+    analysis = analyze_audio(samples)
+    return analysis.model_copy(update={"loudness_lufs": integrated_loudness(path)})
 
 
 def tags_from(name: str, tags: dict[str, str]) -> Song:
@@ -173,8 +185,116 @@ def index_recording(
                     update={"title": identity.title, "artist": identity.artist or tags.artist}
                 )
         key = link.id if link else song_key(tags) if tags.artist else upload.digest
-        analysis = analyze_audio(samples)
+        analysis = recording_analysis(upload.temp, samples)
         return store_audio(root, upload, key, suffix, signature, tags, analysis, origin, link)
+
+
+class Refreshed(NamedTuple):
+    analysis: AudioAnalysis
+    tempo_changed: bool
+
+
+def verified_analysis(path: Path, digest: str) -> AudioAnalysis:
+    """Hold the recording through both the timing and native-channel loudness measurements."""
+    with checked_media(path) as source:
+        if checked_digest(path, source) != digest:
+            raise PublicProblem("The recording changed. Restore the original file first.")
+        return recording_analysis(path, decode_audio(path, 1801))
+
+
+def reanalyze(path: Path, digest: str, saved: str) -> Refreshed | None:
+    """Analyze the verified recording again, or return None when the saved result is current."""
+    earlier = AudioAnalysis.model_validate_json(saved)
+    if earlier.analysis_version >= ANALYSIS_VERSION:
+        return None
+    fresh = verified_analysis(path, digest)
+    return Refreshed(fresh, fresh.bpm != earlier.bpm)
+
+
+def refresh_analysis(root: Path, key: str) -> bool:
+    """Replace a song's earlier analyses. Its file, tags, identity and history stay as they are."""
+    with database(root) as db:
+        row = db.execute(
+            """SELECT m.digest,m.path,m.analysis,p.preferred,
+                      json_extract(p.publication,'$.analysis') AS upgraded
+               FROM local_music m LEFT JOIN music_publications p ON p.digest=m.digest
+               WHERE m.song_id=?""",
+            (key,),
+        ).fetchone()
+    if row is None:
+        raise Missing("Select a track with local audio to refresh its analysis.")
+    # Each update checks the saved text, so it never replaces a result that changed meanwhile.
+    fresh = reanalyze(root / row["path"], row["digest"], row["analysis"])
+    saved = False
+    if fresh:
+        with database(root) as db:
+            # Shared copies carry the tempo as a tag. A new revision republishes them.
+            result = db.execute(
+                """UPDATE local_music SET analysis=?,updated=CASE WHEN ? THEN ? ELSE updated END
+                   WHERE digest=? AND path=? AND analysis=?""",
+                (
+                    fresh.analysis.model_dump_json(),
+                    fresh.tempo_changed,
+                    now(),
+                    row["digest"],
+                    row["path"],
+                    row["analysis"],
+                ),
+            )
+            saved = result.rowcount == 1
+    if not row["upgraded"] or not row["preferred"]:
+        return saved
+    better = shared.below(root / "audio", row["preferred"])
+    upgraded = reanalyze(better, better.stem, row["upgraded"])
+    if not upgraded:
+        return saved
+    with database(root) as db:
+        # Different encodings can still carry identical earlier analysis text.
+        result = db.execute(
+            """UPDATE music_publications SET publication=json_set(publication,'$.analysis',json(?))
+               WHERE digest=? AND preferred=? AND json_extract(publication,'$.source')=?
+               AND json_extract(publication,'$.analysis')=?""",
+            (
+                upgraded.analysis.model_dump_json(),
+                row["digest"],
+                row["preferred"],
+                better.stem,
+                row["upgraded"],
+            ),
+        )
+        if result.rowcount != 1:
+            return saved
+        if upgraded.tempo_changed:
+            db.execute("UPDATE local_music SET updated=? WHERE digest=?", (now(), row["digest"]))
+    return True
+
+
+def refresh_analyses(root: Path, stopped: Callable[[], bool]) -> int:
+    """Refresh playable songs one at a time, so an interrupted run resumes with the rest."""
+    with database(root) as db:
+        rows = db.execute(
+            """SELECT m.song_id,m.path,m.digest FROM local_music m
+               LEFT JOIN music_publications p ON p.digest=m.digest
+               WHERE COALESCE(json_extract(m.analysis,'$.analysis_version'),1)<?
+                  OR (json_extract(p.publication,'$.analysis') IS NOT NULL
+                  AND COALESCE(json_extract(p.publication,'$.analysis.analysis_version'),1)<?)
+               ORDER BY m.updated DESC""",
+            (ANALYSIS_VERSION, ANALYSIS_VERSION),
+        ).fetchall()
+    refreshed = 0
+    for row in rows:
+        if stopped():
+            break
+        try:
+            if verified_music_file(root / row["path"], row["digest"]):
+                refreshed += refresh_analysis(root, row["song_id"])
+        except (Problem, Missing, OSError) as exc:
+            # The earlier analysis stays in use and keeps its label.
+            logger.warning(
+                "music_analysis_not_refreshed",
+                extra={"digest": row["digest"], "reason": type(exc).__name__},
+            )
+    return refreshed
 
 
 def recording_by_id(db: sqlite3.Connection, key: str) -> sqlite3.Row | None:

@@ -7,10 +7,11 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from io import BufferedReader
 from pathlib import Path
-from threading import Lock, Timer
+from threading import BoundedSemaphore, Lock, Timer
 from time import monotonic
 from typing import Annotated, NamedTuple
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request
@@ -20,9 +21,12 @@ from starlette.types import Receive, Scope, Send
 
 from .editing import export_path, verified_export
 from .footage import checked_preview, preview_path
-from .media import checked_media, encode_preview
+from .media import checked_media, encode_preview, file_revision
 from .models import Missing, PublicProblem, Record
-from .storage import audio_digest, database, get_audio, get_clip, get_edit
+from .storage import database, get_audio, get_clip, get_edit, recording_digest
+
+MAX_PLAYERS = 128
+MAX_RETIRED = 65_536
 
 type MediaPath = Annotated[
     str,
@@ -86,42 +90,16 @@ def checked_file(root: Path, path: Path) -> Iterator[BufferedReader]:
         yield source
 
 
-@contextmanager
-def music_preview(root: Path, track_id: str) -> Iterator[BufferedReader]:
-    """Use the same checked handle for cached playback and MP3 downloads."""
-    path, _ = get_audio(root, track_id)
-    output = root / "previews" / f"{audio_digest(path)}.mp3"
-    if not output.exists():
-        encode_preview(
-            root,
-            output.name,
-            [
-                "-i",
-                str(path),
-                "-map",
-                "0:a:0",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "160k",
-                "-map_metadata",
-                "-1",
-            ],
-            180,
-        )
-    with checked_file(root, output) as source:
-        yield source
-
-
-class PlaybackResponse(FileResponse):
+class CheckedFileResponse(FileResponse):
     """Let Starlette parse ranges, but always stream from the handle already checked."""
 
-    def __init__(self, file: BufferedReader, filename: str | None) -> None:
+    def __init__(self, file: BufferedReader, media_type: str, filename: str | None) -> None:
         self.file = file
-        path = Path(str(file.name))
-        media = "audio/mpeg" if path.suffix == ".mp3" else "video/mp4"
         super().__init__(
-            path, media_type=media, filename=filename, stat_result=os.fstat(file.fileno())
+            Path(str(file.name)),
+            media_type=media_type,
+            filename=filename,
+            stat_result=os.fstat(file.fileno()),
         )
 
     @asynccontextmanager
@@ -135,24 +113,81 @@ class PlaybackResponse(FileResponse):
         await super().__call__({**scope, "extensions": extensions}, receive, send)
 
 
+class PlaybackResponse(CheckedFileResponse):
+    def __init__(self, file: BufferedReader, filename: str | None) -> None:
+        media = "audio/mpeg" if Path(str(file.name)).suffix == ".mp3" else "video/mp4"
+        super().__init__(file, media, filename)
+
+
 class PreviewHandles:
     """Own the read-only files for active players and retire their view IDs on exit."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         self._lock = Lock()
+        self._preparing: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
         self._grants: dict[UUID, Grant] = {}
-        self._retired: set[UUID] = set()
+        self._slots = BoundedSemaphore(MAX_PLAYERS)
+        self._retired: set[UUID] | None = set()
+
+    @contextmanager
+    def music_preview(self, track_id: str) -> Iterator[BufferedReader]:
+        """Share preparation of each rendition, never the player's handle or read offset."""
+        path, _ = get_audio(self.root, track_id)
+        with checked_media(path) as music:
+            digest = recording_digest(path, file_revision(music))
+            output = self.root / "previews" / f"{digest}.mp3"
+            with self._lock:
+                prepare = self._preparing.setdefault(output, Lock())
+            with prepare:
+                if not output.exists():
+                    encode_preview(
+                        self.root,
+                        output.name,
+                        [
+                            "-i",
+                            str(path),
+                            "-map",
+                            "0:a:0",
+                            "-c:a",
+                            "libmp3lame",
+                            "-b:a",
+                            "160k",
+                            "-map_metadata",
+                            "-1",
+                        ],
+                        180,
+                    )
+        with checked_file(self.root, output) as source:
+            yield source
 
     def close(self) -> None:
         with self._lock:
+            self._retired = None
             for grant in self._grants.values():
                 grant.expiry.cancel()
                 grant.files.close()
             self._grants.clear()
 
+    def _renewable(self, view: UUID) -> Grant | None:
+        """Under the lock, return the current grant or admit a new view."""
+        prior = self._grants.get(view)
+        if prior:
+            if prior.until > monotonic():
+                return prior
+            self._release(view)
+        if self._retired is None:
+            raise HTTPException(409, "Restart VideoEditor on this PC to open new previews.")
+        if view in self._retired:
+            raise HTTPException(409, "Open the requested preview again.")
+        return None
+
     def _release(self, view: UUID) -> None:
-        self._retired.add(view)
+        if self._retired is not None:
+            self._retired.add(view)
+            # Client-generated IDs have no age. Close admission permanently before forgetting any.
+            if len(self._retired) >= MAX_RETIRED:
+                self._retired = None
         grant = self._grants.pop(view, None)
         if grant:
             grant.expiry.cancel()
@@ -173,7 +208,7 @@ class PreviewHandles:
         if item.source.startswith("/api/exports/"):
             return files.enter_context(verified_export(self.root, media.path.name, media.digest))
         if item.source.startswith("/api/tracks/"):
-            file = files.enter_context(music_preview(self.root, item.source.split("/")[3]))
+            file = files.enter_context(self.music_preview(item.source.split("/")[3]))
             if Path(str(file.name)) != media.path:
                 raise HTTPException(409, "Recording changed. Reopen the preview.")
             return file
@@ -189,13 +224,8 @@ class PreviewHandles:
         host = request.headers["host"]
         view = item.view
         with self._lock:
-            prior = self._grants.get(view)
-            if view in self._retired or (
-                prior
-                and (
-                    prior.host != host or prior.source != item.source or prior.until <= monotonic()
-                )
-            ):
+            prior = self._renewable(view)
+            if prior and (prior.host != host or prior.source != item.source):
                 raise HTTPException(409, "Open the requested preview again.")
         try:
             media = recording(self.root, item.source)
@@ -206,20 +236,22 @@ class PreviewHandles:
             raise HTTPException(409, "Recording changed. Reopen the preview.") from None
         with ExitStack() as files:
             if not prior:
+                if not self._slots.acquire(blocking=False):
+                    raise HTTPException(429, "Close unused preview tabs and retry in one minute.")
+                files.callback(self._slots.release)
                 file = self._capture(item, media, files)
                 digest = media.digest or hashlib.file_digest(file, "sha256").hexdigest()
             with self._lock:
-                if view in self._retired or self._grants.get(view) is not prior:
+                if self._renewable(view) is not prior:
                     raise HTTPException(409, "Open the requested preview again.")
-                if not prior and len(self._grants) >= 128:
-                    raise HTTPException(429, "Close unused preview tabs and retry in one minute.")
+                if prior and prior.recording != media:
+                    self._release(view)
+                    raise HTTPException(409, "Recording changed. Reopen the preview.")
                 until = monotonic() + 60
                 timer = Timer(60, self._expire, args=(view, until))
                 timer.daemon = True
+                timer.start()
                 if prior:
-                    if prior.recording != media or prior.until <= monotonic():
-                        self._release(view)
-                        raise HTTPException(409, "Recording changed. Reopen the preview.")
                     prior.expiry.cancel()
                     grant = prior._replace(until=until, expiry=timer)
                 else:
@@ -227,7 +259,6 @@ class PreviewHandles:
                         host, item.source, media, file, digest, files.pop_all(), until, timer
                     )
                 self._grants[view] = grant
-                timer.start()
         return True
 
     def permits(self, request: Request) -> bool:
@@ -242,11 +273,13 @@ class PreviewHandles:
             return False
         with self._lock:
             current = self._grants.get(view)
+            if current and current.until <= monotonic():
+                self._release(view)
+                return False
             if (
                 not current
                 or current.host != request.headers["host"]
                 or current.source != request.scope["path"]
-                or current.until <= monotonic()
             ):
                 return False
             request.state.playback_view = view

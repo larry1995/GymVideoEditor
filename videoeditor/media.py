@@ -229,13 +229,35 @@ def _verified_upload(
         yield source
 
 
+def checked_digest(path: Path, source: BufferedReader) -> str:
+    """Hash the open media, recheck its identity and link count, then rewind for delivery."""
+    digest = hashlib.file_digest(source, "sha256").hexdigest()
+    _check_identity(path, source)
+    source.seek(0)
+    return digest
+
+
+def file_revision(source: BufferedReader) -> tuple[int, int, int, int, int]:
+    """Use the change time, even on Windows where stat's ctime is the creation time."""
+    info = os.fstat(source.fileno())
+    changed = info.st_ctime_ns
+    if sys.platform == "win32":
+        # FILE_BASIC_INFO holds four timestamps followed by attributes and padding.
+        basic = (ctypes.c_int64 * 5)()
+        query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+        query.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        if not query(msvcrt.get_osfhandle(source.fileno()), 0, basic, ctypes.sizeof(basic)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        changed = basic[3]
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
 def verify_original(path: Path, digest: str) -> None:
     """Require an independent regular file and rehash the pinned bytes on every retry."""
     try:
         with checked_media(path) as source:
-            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+            if checked_digest(path, source) != digest:
                 raise PublicProblem("Original differs from the upload. Check the library.")
-            _check_identity(path, source)
     except OSError as exc:
         raise PublicProblem("Cannot verify the original. Check the file and permissions.") from exc
 
@@ -498,6 +520,37 @@ def room_filter(duration: float, rate: int) -> str:
     return (
         f"aresample={rate}:async=1:first_pts=0,apad,atrim=duration={duration},asetpts=PTS-STARTPTS"
     )
+
+
+def integrated_loudness(path: Path) -> float | None:
+    """Measure the first audio stream in its native channel layout, before downmixing."""
+    report = run(
+        [
+            *FFMPEG,
+            *LOCAL,
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-af",
+            "atrim=duration=1801,ebur128=metadata=1,ametadata=mode=print:key=lavfi.r128.I:file=-",
+            "-f",
+            "null",
+            "-",
+        ],
+        180,
+    )
+    _, marker, tail = report.rpartition(b"lavfi.r128.I=")
+    if not marker or not tail.strip():
+        raise PublicProblem("No integrated loudness reported. Check FFmpeg's ebur128 filter.")
+    try:
+        value = float(tail.splitlines()[0])
+    except ValueError as exc:
+        raise PublicProblem("Invalid integrated loudness reported by FFmpeg.") from exc
+    if not math.isfinite(value):
+        raise PublicProblem("Non-finite integrated loudness reported by FFmpeg.")
+    # FFmpeg reports its absolute gate when there are no audible blocks.
+    return value if value > -70 else None
 
 
 def decode_audio(path: Path, limit: float) -> Signal:

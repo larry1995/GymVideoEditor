@@ -117,21 +117,26 @@ def request(
         return send()
 
 
-def fetch(url: str) -> bytes:
-    """Honor configured proxies for anonymous public catalogs and model downloads only."""
+@contextmanager
+def public_read(url: str | httpx.URL, timeout: float) -> Iterator[httpx.Response]:
+    """Honor configured proxies for public requests without logging temporary URLs."""
+    message = httpx.Request("GET", url)
+    proxies = getproxies()
+    proxy = proxies.get(message.url.scheme) or proxies.get("all")
+    if proxy and proxy_bypass(message.url.netloc.decode("ascii")):
+        proxy = None
+    if proxy and "://" not in proxy:
+        proxy = "http://" + proxy
+    with (
+        httpx.HTTPTransport(proxy=proxy) as transport,
+        exchange(message, timeout, transport) as response,
+    ):
+        yield response
 
+
+def fetch(url: str) -> bytes:
     def read() -> bytes:
-        message = httpx.Request("GET", url)
-        proxies = getproxies()
-        proxy = proxies.get(message.url.scheme) or proxies.get("all")
-        if proxy and proxy_bypass(message.url.netloc.decode("ascii")):
-            proxy = None
-        if proxy and "://" not in proxy:
-            proxy = "http://" + proxy
-        with (
-            httpx.HTTPTransport(proxy=proxy) as transport,
-            exchange(message, 25, transport) as response,
-        ):
+        with public_read(url, 25) as response:
             return response.raise_for_status().read()
 
     with network_errors("GET"):

@@ -16,8 +16,9 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from . import color
-from .catalog import catalog, track_by_id
+from .catalog import AudioIdentity, LocalAudio, catalog_snapshot, track_by_id
 from .footage import analyze_clip, current_analysis, plan_cut
+from .library import refresh_analysis
 from .media import (
     CAMERA_AVC,
     FFMPEG,
@@ -26,6 +27,7 @@ from .media import (
     audio_stream,
     camera_input,
     camera_seconds,
+    checked_digest,
     checked_media,
     open_readonly,
     probe,
@@ -56,7 +58,7 @@ from .models import (
     Track,
 )
 from .pose import Progress
-from .storage import database, get_audio, get_clip, now, save_clip
+from .storage import database, get_clip, now, save_clip
 
 PLATFORM_ACTION: dict[Platform, str] = {
     "Instagram Reels": "Create a Reel, select the video and tap Audio.",
@@ -64,6 +66,10 @@ PLATFORM_ACTION: dict[Platform, str] = {
     "YouTube Shorts": "Create a Short, select the video and choose Add sound.",
 }
 BEAT_TOLERANCE = 0.075
+RESELECT_AUDIO = (
+    "The selected recording changed or cannot be verified. "
+    "Choose the local song and confirm permission again."
+)
 # Keep the edit-list offset precise when the same H.264 stream is muxed a second time.
 MP4_OUTPUT = (
     "-movie_timescale",
@@ -79,7 +85,7 @@ MP4_OUTPUT = (
 
 class Version(NamedTuple):
     track: Track | None
-    music: Path | None
+    music: LocalAudio | None
     sync: Sync
 
 
@@ -325,6 +331,7 @@ class RenderCredit(Record):
     duration: Seconds | None
     origin: MusicSource | None
     sources: tuple[Credit, ...]
+    recording: AudioIdentity | None = None
 
 
 class QueuedRender(RenderRequest):
@@ -336,17 +343,38 @@ def freeze_render(root: Path, request: RenderRequest) -> QueuedRender:
     """Capture the selected credits and omitted cues. An explicit null means automatic timing."""
     choices = list(request.choices)
     credits: list[RenderCredit] = []
-    tracks = catalog(root) if any(item.track_id for item in choices) else []
+    tracks, recordings = (
+        catalog_snapshot(root) if any(item.track_id for item in choices) else ([], {})
+    )
     for index, item in enumerate(request.choices):
         if item.track_id is None:
             continue
         track = track_by_id(tracks, item.track_id)
-        credits.append(RenderCredit.model_validate(track, from_attributes=True))
+        credit = RenderCredit.model_validate(track, from_attributes=True)
+        if music := recordings.get(item.track_id):
+            credit = credit.model_copy(update={"recording": music.identity})
+        credits.append(credit)
         if "cue" not in item.model_fields_set:
             choices[index] = item.model_copy(update={"cue": track.cue})
     return QueuedRender(
         **request.model_dump(exclude={"choices"}), choices=tuple(choices), credits=tuple(credits)
     )
+
+
+def current_tracks(
+    root: Path, choices: tuple[Choice, ...]
+) -> tuple[list[Track], dict[str, LocalAudio]]:
+    """Refresh just the selected recordings before choosing a cue or reading current permissions."""
+    tracks, recordings = catalog_snapshot(root)
+    earlier = {
+        track.id for track in tracks if track.analysis_state == "earlier" and not track.blocked
+    }
+    chosen = [c.track_id for c in choices if c.track_id in earlier]
+    if not chosen:
+        return tracks, recordings
+    for key in chosen:
+        refresh_analysis(root, key)
+    return catalog_snapshot(root)
 
 
 def prepare(root: Path, request: QueuedRender, cut: Cut) -> list[Version]:
@@ -355,7 +383,11 @@ def prepare(root: Path, request: QueuedRender, cut: Cut) -> list[Version]:
     if len({c.track_id for c in request.choices}) != len(request.choices):
         raise PublicProblem("Select each track once per batch.")
     versions: list[Version] = []
-    tracks = catalog(root)
+    tracks, recordings = (
+        current_tracks(root, request.choices)
+        if any(c.track_id for c in request.choices)
+        else ([], {})
+    )
     for choice in request.choices:
         if choice.track_id is None:
             if request.mode != "social":
@@ -377,15 +409,24 @@ def prepare(root: Path, request: QueuedRender, cut: Cut) -> list[Version]:
         track = track_by_id(tracks, choice.track_id)
         if track.blocked:
             raise PublicProblem("This track is blocked. Restore it in preferences before using it.")
-        path, audio = get_audio(root, track.id) if track.local else (None, None)
-        # Check permissions, blocks and the actual recording live. Only the credit is historical.
-        if request.credits:
-            credit = next((entry for entry in request.credits if entry.id == track.id), None)
-            if credit is None:
-                raise PublicProblem("The queued song credit is missing. Create a new render.")
-            track = track.model_copy(update=dict(credit))
+        if track.analysis_state == "earlier":
+            raise PublicProblem("The recording changed during analysis. Rescan the library.")
+        music = recordings.get(track.id)
+        credit = next((entry for entry in request.credits if entry.id == track.id), None)
+        # A catalog ID can be reassigned. Earlier jobs cannot prove which bytes were authorized.
+        if not music or not credit or music.identity != credit.recording:
+            if request.mode == "local":
+                raise PublicProblem(RESELECT_AUDIO)
+            music = None
+        if request.credits and not credit:
+            raise PublicProblem("The queued song credit is missing. Create a new render.")
+        if credit:
+            track = track.model_copy(
+                update={key: value for key, value in credit if key != "recording"}
+            )
+        audio = music.analysis if music else None
         sync = synchronize(cut, track, audio, choice, request.mode, request.platform)
-        versions.append(Version(track, path, sync))
+        versions.append(Version(track, music, sync))
     return versions
 
 
@@ -639,7 +680,8 @@ def prepared_batch(
         track = version.track
         output = clean
         if request.mode == "local":
-            if not version.music:
+            music = version.music
+            if not music:
                 raise PublicProblem("Cannot mix a recording without local audio.")
             filename = f"{edit_id}.mp4"
             restored = resume_render(root, filename)
@@ -647,8 +689,13 @@ def prepared_batch(
                 output = restored
             else:
                 with staging_file(root, f"{uuid4().hex}.mp4") as temp:
-                    with verified_export(root, clean.path.name, clean.sha256):
-                        mix(clean.path, version.music, temp, cut, version.sync.start, clip, request)
+                    with (
+                        verified_export(root, clean.path.name, clean.sha256),
+                        checked_media(music.path) as source,
+                    ):
+                        if checked_digest(music.path, source) != music.identity.rendition:
+                            raise PublicProblem(RESELECT_AUDIO)
+                        mix(clean.path, music.path, temp, cut, version.sync.start, clip, request)
                     output = publish_render(root, temp, filename)
         source_url = next((c.url for c in track.sources if c.url), None) if track else None
         if track and track.origin and request.mode == "local":

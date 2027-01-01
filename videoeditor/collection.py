@@ -16,6 +16,7 @@ from filelock import FileLock, Timeout
 from pydantic import ValidationError
 
 from . import beetlib, inbox, organize, shared
+from .library import refresh_analyses
 from .models import AudioAnalysis, Problem, Record, Song
 from .network import retry_read
 from .storage import database, now, verified_copy, verified_music_file
@@ -261,6 +262,7 @@ def scan(
     if pending and not stopped():
         sleep(inbox.SETTLE_SECONDS)
         pending = inbox.ingest(root, lock, retry_before, stopped)
+    refresh_analyses(root, stopped)
     organize_library(root, retry_before, stopped)
     if stopped():
         return "The scan was interrupted. Run another scan to resume."

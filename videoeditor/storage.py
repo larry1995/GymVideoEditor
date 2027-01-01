@@ -376,27 +376,38 @@ def preferences(root: Path) -> Preferences:
 
 
 def save_preferences(root: Path, value: Preferences) -> Preferences:
+    # Older clients omit these fields. An explicit empty list still clears the selection.
+    omitted = {"favorites", "languages"} - value.model_fields_set
     with database(root) as db:
+        if omitted:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM preferences WHERE id=1").fetchone()
+            previous = Preferences.model_validate_json(row["value"])
+            value = value.model_copy(update=previous.model_dump(include=omitted))
         db.execute("UPDATE preferences SET value=? WHERE id=1", (value.model_dump_json(),))
     return value
 
 
 @lru_cache(maxsize=512)
-def recording_digest(path: Path, revision: tuple[int, int, int, int]) -> str:
+def recording_digest(path: Path, revision: tuple[int, int, int, int, int]) -> str:
     """Hash once per file revision so catalog searches don't reread all the recordings."""
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    with media.checked_media(path) as stream:
+        digest = media.checked_digest(path, stream)
+        if media.file_revision(stream) != revision:
+            raise PublicProblem("The recording changed while checking it. Rescan the library.")
+        return digest
 
 
 def audio_digest(path: Path) -> str:
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise PublicProblem("Expected a regular audio file.")
-    return recording_digest(path, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    with media.checked_media(path) as stream:
+        return recording_digest(path, media.file_revision(stream))
 
 
 def verified_music_file(path: Path, digest: str) -> bool:
     try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
         return audio_digest(path) == digest
     except FileNotFoundError:
         return False
@@ -412,14 +423,22 @@ def verified_copy(root: Path, file: str, sha256: str) -> Path | None:
     return path if verified_music_file(path, sha256) else None
 
 
-def original_audio(root: Path, song_id: str) -> tuple[Path, AudioAnalysis]:
+def original_recording(root: Path, song_id: str) -> sqlite3.Row:
+    """Read the original's location, display name and trusted digest in one snapshot."""
     with database(root) as db:
-        row = db.execute(
-            "SELECT path,analysis,digest FROM local_music WHERE song_id=?",
+        row: sqlite3.Row | None = db.execute(
+            "SELECT path,analysis,digest,name FROM local_music WHERE song_id=?",
             (song_id,),
         ).fetchone()
+    if row and (root / row["path"]).parent != root / "audio":
+        raise PublicProblem("Unexpected recording location. Check the library.")
     if not row or not (root / row["path"]).is_file():
         raise Missing("No local audio. Import a permitted copy or use social export.")
+    return row
+
+
+def original_audio(root: Path, song_id: str) -> tuple[Path, AudioAnalysis]:
+    row = original_recording(root, song_id)
     if not verified_music_file(root / row["path"], row["digest"]):
         raise PublicProblem("The original recording has changed. Restore it or use social export.")
     return root / row["path"], AudioAnalysis.model_validate_json(row["analysis"])

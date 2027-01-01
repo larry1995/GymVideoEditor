@@ -1,6 +1,6 @@
 """Stream a reviewed recording into the ordinary local music index without transcoding."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -10,8 +10,8 @@ from . import shared
 from .catalog import catalog, track_by_id
 from .library import index_audio
 from .media import InputFile, discard_upload, stage_audio
-from .models import Problem, PublicProblem, Track
-from .network import retry_read
+from .models import PublicProblem, Track
+from .network import NetworkProblem, public_read, retry_read
 from .pose import Progress
 from .releases import BY_ID, LosslessEdition, Release, audio_url, lossless_url, origin
 from .storage import verified_music_file
@@ -39,16 +39,15 @@ def chunks(response: httpx.Response, limit: int) -> Iterator[bytes]:
     for chunk in response.iter_bytes(chunk_size=256 * 1024):
         total += len(chunk)
         if total > limit:
-            raise Problem(f"Release exceeds its reviewed limit of {limit} bytes.")
+            raise PublicProblem("Download exceeds the reviewed size. Check the release page.")
         yield chunk
 
 
 def receive(root: Path, release: Release, asset: Asset) -> InputFile:
     """Use only the reviewed publisher's media host. Keep temporary links out of messages."""
     target = httpx.URL(asset.url)
-    page = origin(release).url
     for hop in range(4):
-        with httpx.stream("GET", target, follow_redirects=False, timeout=35) as response:
+        with public_read(target, 35) as response:
             if response.has_redirect_location:
                 target = target.join(response.headers["location"])
                 archive = release.source == "the-slip" and target.host.endswith(".archive.org")
@@ -63,7 +62,7 @@ def receive(root: Path, release: Release, asset: Asset) -> InputFile:
                     or target.port not in (443, None)
                     or target.userinfo
                 ):
-                    raise Problem(f"Unexpected redirect for {release.song.title} at {page}.")
+                    raise PublicProblem("Unexpected music redirect. Check the release page.")
                 continue
             response.raise_for_status()
             kind = response.headers.get("content-type", "").partition(";")[0].lower()
@@ -71,12 +70,12 @@ def receive(root: Path, release: Release, asset: Asset) -> InputFile:
             if response.status_code != 200 or (
                 kind not in MIME[asset.format] and not artist_binary
             ):
-                raise Problem(
-                    f"Expected a full {asset.format} from {page}, got HTTP {response.status_code} ({kind})."
+                raise PublicProblem(
+                    f"Expected a complete {asset.format}. Check the publisher's release page."
                 )
             name = release_name(release, asset.format)
             return stage_audio(root, name, chunks(response, asset.limit))
-    raise Problem(f"Too many redirects from {page}.")
+    raise PublicProblem("Too many music redirects. Check the release page.")
 
 
 def release_name(release: Release, format_name: AudioFormat) -> str:
@@ -84,35 +83,47 @@ def release_name(release: Release, format_name: AudioFormat) -> str:
 
 
 def verified_asset(root: Path, release: Release, asset: Asset) -> InputFile:
-    page = str(origin(release).url)
     try:
-        upload = retry_read(lambda: receive(root, release, asset), page)
+        upload = retry_read(lambda: receive(root, release, asset), "GET")
     except httpx.HTTPStatusError as exc:
-        raise Problem(
-            f"Music download at {page} returned HTTP {exc.response.status_code} ({exc.response.reason_phrase})."
+        raise PublicProblem(
+            f"Music download returned HTTP {exc.response.status_code}. "
+            "Retry later or check the release page."
         ) from None
-    except (httpx.TransportError, httpx.InvalidURL) as exc:
-        raise Problem(
-            f"Music download at {page} failed ({type(exc).__name__}). Retry the track."
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+        raise PublicProblem(
+            "Music download failed. Check the connection and retry the track."
         ) from None
     if upload.digest != asset.sha256:
         discard_upload(upload)
-        raise Problem(
-            f"The {asset.format} for {release.song.title} differs from the reviewed recording. Check the release page."
+        raise PublicProblem(
+            f"The {asset.format} differs from the reviewed recording. Check the release page."
         )
     return upload
 
 
+def reviewed_url(resolve: Callable[[], str]) -> str:
+    """Release-page checks can fail before the download starts. Keep provider text private."""
+    try:
+        return resolve()
+    except NetworkProblem:
+        raise PublicProblem(
+            "Cannot reach the release page. Check the connection and retry."
+        ) from None
+    except ValueError:
+        raise PublicProblem(
+            "The reviewed download could not be verified. Check the release page or import permitted audio."
+        ) from None
+
+
 def verified_file(root: Path, release: Release) -> InputFile:
-    return verified_asset(
-        root, release, Asset(audio_url(release), "MP3", release.sha256, MAX_BYTES)
-    )
+    url = reviewed_url(lambda: audio_url(release))
+    return verified_asset(root, release, Asset(url, "MP3", release.sha256, MAX_BYTES))
 
 
 def verified_lossless(root: Path, release: Release, edition: LosslessEdition) -> InputFile:
-    asset = Asset(
-        lossless_url(release, edition), edition.format, edition.sha256, edition.size_bytes
-    )
+    url = reviewed_url(lambda: lossless_url(release, edition))
+    asset = Asset(url, edition.format, edition.sha256, edition.size_bytes)
     return verified_asset(root, release, asset)
 
 

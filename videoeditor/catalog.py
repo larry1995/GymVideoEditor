@@ -9,7 +9,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from pydantic import HttpUrl
 
@@ -24,6 +24,8 @@ from .models import (
     MusicSource,
     Problem,
     PublicProblem,
+    Record,
+    Sha256,
     Song,
     SourceStatus,
     Track,
@@ -31,6 +33,7 @@ from .models import (
 from .network import NetworkProblem
 from .providers import Feed, feeds, shazam_entries
 from .releases import BY_ID, offer
+from .rhythm import ANALYSIS_VERSION, catalog_analysis
 from .storage import (
     database,
     normalized,
@@ -206,12 +209,22 @@ class Evidence(NamedTuple):
     credit: Credit
 
 
+class AudioIdentity(Record):
+    original: Sha256
+    rendition: Sha256
+
+
+class LocalAudio(NamedTuple):
+    path: Path
+    identity: AudioIdentity
+    analysis: AudioAnalysis
+
+
 class FileInfo(NamedTuple):
     name: str
     song: Song
     updated: str
-    analysis: AudioAnalysis
-    available: bool
+    audio: LocalAudio | None
     needs_scan: bool
     origin: MusicSource | None
     copy: shared.Publication | None
@@ -225,10 +238,20 @@ def file_info(root: Path, row: sqlite3.Row) -> FileInfo:
     song = Song.model_validate_json(row["tags"])
     if copy and not song.artist:
         song = song.model_copy(update={"artist": copy.artist, "title": copy.title})
-    original = verified_music_file(root / row["path"], row["digest"])
-    needs_scan = (
-        original and copy is not None and verified_copy(root, copy.file, copy.sha256) is None
-    )
+    path = root / row["path"]
+    if path.parent != root / "audio":
+        raise PublicProblem("Unexpected recording location. Check the library.")
+    original = verified_music_file(path, row["digest"])
+    playable = verified_copy(root, copy.file, copy.sha256) if original and copy else path
+    audio = None
+    if original and playable:
+        audio = LocalAudio(
+            playable,
+            AudioIdentity(original=row["digest"], rendition=copy.sha256 if copy else row["digest"]),
+            copy.analysis
+            if copy and copy.analysis
+            else AudioAnalysis.model_validate_json(row["analysis"]),
+        )
     encoding = row["digest"] if original else None
     if row["preferred"] and original:
         preferred = shared.below(root / "audio", row["preferred"])
@@ -238,11 +261,8 @@ def file_info(root: Path, row: sqlite3.Row) -> FileInfo:
         row["name"],
         song,
         max(row["updated"], row["organized"] or ""),
-        copy.analysis
-        if copy and copy.analysis
-        else AudioAnalysis.model_validate_json(row["analysis"]),
-        original and not needs_scan,
-        needs_scan,
+        audio,
+        original and playable is None,
         MusicSource.model_validate_json(row["origin"]) if row["origin"] else None,
         copy,
         encoding,
@@ -277,6 +297,18 @@ def category(analysis: AudioAnalysis) -> str:
     return f"{pace} · {energy} energy"
 
 
+def summarize(analysis: AudioAnalysis) -> str:
+    if analysis.analysis_version == 1:
+        return "Tempo and bars not checked · earlier analysis"
+    beats = f"{len(analysis.beats)} beats" if analysis.beats else "No steady beat found"
+    summary = f"{beats} · {len(analysis.drops)} drops · {len(analysis.choruses)} hook candidates"
+    if analysis.analysis_version == 2:
+        return summary + " · earlier analysis, loudness and transitions pending"
+    if analysis.analysis_version < ANALYSIS_VERSION:
+        return summary + " · earlier analysis, timing refresh pending"
+    return summary
+
+
 def combine(
     key: str,
     evidence: list[Evidence],
@@ -286,15 +318,15 @@ def combine(
 ) -> Track:
     tags = ([file.song] if file else []) + [item.song for item in evidence]
     sources = tuple(sorted((item.credit for item in evidence), key=lambda c: c.rank or 100000))
-    audio = file.analysis if file and file.available else None
-    copy = file.copy if file and file.available else None
+    audio = catalog_analysis(file.audio.analysis) if file and file.audio else None
+    copy = file.copy if file and file.audio else None
     authorized = offer(key, sources)
     lossless = lossless_option(key, file) if authorized or (file and file.origin) else None
     restore_lossless = file and file.origin and Path(file.name).suffix.lower() != ".mp3"
     genres = tuple(g for song in tags for g in song.genres) + (copy.genres if copy else ())
-    summary = None
+    state: Literal["current", "earlier"] | None = None
     if audio:
-        summary = f"{len(audio.beats)} beats · {len(audio.drops)} drops · {len(audio.choruses)} hook candidates"
+        state = "current" if audio.analysis_version >= ANALYSIS_VERSION else "earlier"
     return Track(
         id=key,
         title=tags[0].title,
@@ -327,11 +359,15 @@ def combine(
         blocked=key in blocked,
         uses=uses,
         updated=max([c.updated for c in sources] + ([file.updated] if file else [])),
-        analysis_summary=summary,
+        analysis_summary=summarize(audio) if audio else None,
+        analysis_state=state,
+        tempo_confidence=audio.tempo_confidence if audio else None,
+        downbeat_confidence=audio.downbeat_confidence if audio else None,
     )
 
 
-def catalog(root: Path) -> list[Track]:
+def catalog_snapshot(root: Path) -> tuple[list[Track], dict[str, LocalAudio]]:
+    """Keep private recording identities and the public credits from the same catalog rows."""
     blocked = set(preferences(root).blocked)
     with database(root) as db:
         metadata = db.execute("SELECT * FROM listings ORDER BY updated DESC").fetchall()
@@ -347,10 +383,15 @@ def catalog(root: Path) -> list[Track]:
         credit = Credit(**entry.listing.model_dump(), source=row["source"], updated=row["updated"])
         grouped[row["song_id"]].append(Evidence(entry.song, credit))
     files = {row["song_id"]: file_info(root, row) for row in local}
-    return [
+    tracks = [
         combine(key, grouped[key], files.get(key), blocked, usage.get(key, 0))
         for key in dict.fromkeys([*files, *grouped])
     ]
+    return tracks, {key: file.audio for key, file in files.items() if file.audio}
+
+
+def catalog(root: Path) -> list[Track]:
+    return catalog_snapshot(root)[0]
 
 
 def track_by_id(tracks: list[Track], key: str) -> Track:

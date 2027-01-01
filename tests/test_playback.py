@@ -1,7 +1,13 @@
 """Protect media when a native browser player fetches a range outside a service worker."""
 
 import sys
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
+from threading import Barrier, Event
+from time import monotonic
 from uuid import uuid4
 
 import httpx2 as httpx
@@ -9,12 +15,66 @@ import pytest
 
 from videoeditor import playback
 from videoeditor.api import Imported, create_app, launch_code
+from videoeditor.editing import verified_export
 from videoeditor.library import retag
-from videoeditor.models import Song
+from videoeditor.media import encode_preview
+from videoeditor.models import AudioAnalysis, Entry, Listing, Song
+from videoeditor.storage import get_audio
 
 from . import studio_client
 from .media_samples import percussion
 from .test_safety import rendered, serving
+
+
+def test_overlapping_first_players_share_one_preview_after_link_and_relink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(playback, "MAX_PLAYERS", 2)
+    encoded: list[str] = []
+    ready = Barrier(2, timeout=15)
+
+    def overlap(root: Path, song: str) -> tuple[Path, AudioAnalysis]:
+        result = get_audio(root, song)
+        ready.wait()
+        return result
+
+    def count_encode(root: Path, name: str, arguments: list[str], timeout: float) -> Path:
+        encoded.append(name)
+        return encode_preview(root, name, arguments, timeout)
+
+    entry = Entry(
+        song=Song(artist="Fixture", title="Linked"), listing=Listing(platform="Test", url=None)
+    )
+    route = "/api/playback"
+    with studio_client(tmp_path) as editor, ThreadPoolExecutor(2) as pool:
+        (key,) = editor.post("/api/metadata", json=entry.model_dump()).raise_for_status().json()
+        source = f"/api/tracks/{key}/audio"
+        for number, bpm in enumerate((120, 150), 1):
+            signal = percussion(tmp_path / f"{bpm}.wav", bpm, 20)
+            linked = editor.post(
+                f"/api/audio?link={key}", files={"file": (signal.name, signal.read_bytes())}
+            )
+            assert linked.raise_for_status().json()["id"] == key
+            players = [{"source": source, "view": str(uuid4())} for _ in range(2)]
+            with monkeypatch.context() as race:
+                race.setattr(playback, "get_audio", overlap)
+                race.setattr(playback, "encode_preview", count_encode)
+                opened = [pool.submit(editor.put, route, json=item) for item in players]
+                assert [reply.result().status_code for reply in opened] == [200, 200]
+            assert len(encoded) == len(set(encoded)) == number
+            preview = tmp_path / "previews" / encoded[-1]
+            data = editor.get(f"/api/tracks/{key}/mp3").raise_for_status().content
+            assert data == preview.read_bytes() and len(data) > 1024
+            for player in players:
+                url = source + "?view=" + player["view"]
+                part = editor.get(url, headers={"Range": "bytes=4-1023"})
+                assert part.status_code == 206 and part.content == data[4:1024]
+                editor.request("DELETE", route, json=player).raise_for_status()
+                assert editor.get(url).status_code == 401
+            with preview.open("r+b") as released:
+                assert released.read(32) == data[:32]
+            if number == 1:
+                get_audio(tmp_path, key)[0].rename(tmp_path / "unlinked.wav")
 
 
 def test_playback_does_not_follow_reassigned_track_ids(
@@ -139,3 +199,70 @@ def test_native_playback_is_read_only_and_scoped(
         assert browser.put("/api/playback", json=pending, headers=access).status_code == 409
         with exported.open("r+b") as released:
             assert released.read(32) == data[:32]
+
+
+def test_pending_players_count_toward_limits_and_cannot_outlive_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(playback, "MAX_PLAYERS", 2)
+    monkeypatch.setattr(playback, "MAX_RETIRED", 2)
+    edit = rendered(tmp_path)
+    source = f"/api/exports/{edit.id}/video"
+    active, pending, other, late = ({"source": source, "view": str(uuid4())} for _ in range(4))
+    opened, resume = Event(), Event()
+
+    @contextmanager
+    def pause_open(root: Path, filename: str, digest: str | None) -> Iterator[BufferedReader]:
+        with verified_export(root, filename, digest) as file:
+            if not opened.is_set():
+                opened.set()
+                assert resume.wait(10)
+            yield file
+
+    route = "/api/playback"
+    with studio_client(tmp_path) as editor, ThreadPoolExecutor(max_workers=1) as pool:
+        editor.put(route, json=active).raise_for_status()
+        monkeypatch.setattr(playback, "verified_export", pause_open)
+        delayed = pool.submit(editor.put, route, json=pending)
+        try:
+            assert opened.wait(10)
+            assert editor.put(route, json=other).status_code == 429
+            # A DELETE can arrive before the matching initial PUT.
+            for item in (other, late):
+                editor.request("DELETE", route, json=item).raise_for_status()
+        finally:
+            resume.set()
+        assert delayed.result().status_code == 409
+        assert editor.put(route, json=other).status_code == 409
+        fresh = editor.put(route, json={"source": source, "view": str(uuid4())})
+        assert fresh.status_code == 409 and "Restart VideoEditor" in fresh.text
+        editor.put(route, json=active).raise_for_status()
+        url = source + "?view=" + active["view"]
+        assert editor.get(url, headers={"Range": "bytes=0-7"}).status_code == 206
+        editor.request("DELETE", route, json=active).raise_for_status()
+        assert editor.get(url).status_code == 401
+        assert editor.put(route, json=active).status_code == 409
+    with (tmp_path / "exports" / edit.filename).open("r+b") as released:
+        assert released.read(1)
+
+
+def test_expired_preview_releases_slot_and_cannot_be_renewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(playback, "MAX_PLAYERS", 1)
+    edit = rendered(tmp_path)
+    source = f"/api/exports/{edit.id}/video"
+    first, second = ({"source": source, "view": str(uuid4())} for _ in range(2))
+    route = "/api/playback"
+    with studio_client(tmp_path) as editor:
+        editor.put(route, json=first).raise_for_status()
+        assert editor.put(route, json=second).status_code == 429
+        expired = monotonic() + 61
+        monkeypatch.setattr(playback, "monotonic", lambda: expired)
+        assert editor.get(source + "?view=" + first["view"]).status_code == 401
+        assert editor.put(route, json=first).status_code == 409
+        with (tmp_path / "exports" / edit.filename).open("r+b") as released:
+            assert released.read(1)
+        editor.put(route, json=second).raise_for_status()
+    with (tmp_path / "exports" / edit.filename).open("r+b") as released:
+        assert released.read(1)
