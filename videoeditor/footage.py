@@ -29,6 +29,13 @@ MOTION_FLOOR = 0.004
 ANALYSIS_VERSION = 4
 
 
+def checked_version(clip: Clip) -> int:
+    version = clip.analysis.analysis_version
+    if version > ANALYSIS_VERSION:
+        raise PublicProblem("Update VideoEditor before processing this newer analysis.")
+    return version
+
+
 def current_analysis(clip: Clip) -> bool:
     if clip.analysis.analysis_version > ANALYSIS_VERSION:
         raise PublicProblem("Update VideoEditor before processing this newer analysis.")
