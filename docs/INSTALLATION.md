@@ -27,6 +27,8 @@ Use an FFmpeg build with H.264 (libx264), AAC, Chromaprint, zscale, tonemap and 
 
 The first setup needs package access unless the caches are populated. Keep project files local. The supplied `.env.example` describes optional settings. Never overwrite an existing `.env` or copy its contents into a ticket. Set `VIDEOEDITOR_REFRESH=off` and `VIDEOEDITOR_MUSICBRAINZ=off` for local-only music discovery. Store authorized music in `Music\Inbox`. Only the video import folder is for training videos.
 
+Video analysis uses MediaPipe on this PC. [Google’s MediaPipe data terms](https://developers.google.com/edge/mediapipe/legal/tos) say that input video stays on the device. The SDK can send usage and performance metrics, general media characteristics and system information. An offline model cache does not disable those metrics. On this host the native library logged unsuccessful attempts to send metrics. This does not establish whether other attempts succeeded.
+
 The pose model is verified against its pinned SHA-256. Preflight the multilingual CPU speech model with the following command. It validates existing files and retrieves only missing model resources. No personal media is transmitted.
 
 ```powershell
